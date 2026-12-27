@@ -8,9 +8,10 @@ This project isn't affiliated with Folding@home or endorsed by it.
 
 ## What it does
 
-- **Folds on the CPU** with the cores a8 and a9 (GROMACS), which run inside the app.
-- **Folds on the GPU** with the cores 27 and 28 (OpenMM), in builds that include the GPU parts. They run through Wine, FEX
-  and OpenCL on Metal. This needs [StikDebug](https://github.com/StikDebug/StikDebug) on the device.
+- **Folds on the CPU** with the cores a8 and a9 (GROMACS), which run natively inside the app.
+- **Folds on the GPU** with the cores 27 and 28 (OpenMM), which run through Wine, FEX
+  and OpenCL on Metal. GPU folding needs [StikDebug](https://github.com/StikDebug/StikDebug) for JIT.
+- **Doublechecks its work** by re-calculating the first Work Unit on a PC to make sure that even untested devices submit correct results.
 - **Requests work units and returns the results** under your user name, team and passkey, like the desktop client.
 - **Keeps the device cool**: a limit for the CPU and one for the GPU, and a pause when the device gets hot.
 - **Shows** the progress, the estimated points, the molecule in 3D, the project's description, and the statistics of
@@ -20,13 +21,13 @@ This project isn't affiliated with Folding@home or endorsed by it.
 
 | | |
 | --- | --- |
-| Devices | Tested on one iPhone 17 Pro with iOS 27.3. The app installs on every iPhone and iPad with iOS 26 or newer, but none of the others has been tried. |
+| Devices | Tested on one iPhone 17 Pro with iOS 27.3. The app supports every iPhone and iPad with iOS 26 or newer. |
 | CPU cores | a8 and a9. Core aa isn't supported. |
-| GPU cores | 28 and 27, only with a developer certificate and StikDebug for JIT |
+| GPU cores | 28 and 27, only with a developer certificate and StikDebug for JIT. |
 | Distribution | You build and sign the app yourself. See [docs/building.md](docs/building.md) |
 
 The first unit that each core completes on a device has to be calculated again on a Windows PC and give a matching result.
-Until then the app keeps that core's results to itself. See [docs/verification.md](docs/verification.md). This verification step is built in to make sure that we only submit valid data.
+Until then the app won't submit the results to f@h servers. See [docs/verification.md](docs/verification.md). This verification step is built in to make sure that we only submit valid data.
 
 iPhone 17 Pro is able to comfortably finish a CPU or GPU WU overnight.
 
@@ -35,15 +36,16 @@ iPhone 17 Pro is able to comfortably finish a CPU or GPU WU overnight.
 <details><summary>Expand</summary>
 <p>
 
-![CPU Folding](/docs/img/1_cpu_folding.png)
-![GPU Folding](/docs/img/2_gpu_folding.png)
-![Work Units](/docs/img/3_work_units.png)
-![Work Unit Detail](/docs/img/4_work_unit_detail.png)
-![Protein Viewer](/docs/img/5_protein_viewer.png)
-![Leaderboard](/docs/img/6_leaderboard.png)
-![Settings - Resources](/docs/img/7_settings_resources.png)
-![Settings - Cores](/docs/img/8_settings_cores.png)
-![Background Folding](/docs/img/9_background_folding.png)
+<img src="/docs/img/1_cpu_folding.png" width="300"/>
+<img src="/docs/img/2_gpu_folding.png" width="300"/>
+<img src="/docs/img/3_work_units.png" width="300"/>
+<img src="/docs/img/4_work_unit_detail.png" width="300"/>
+<img src="/docs/img/5_protein_viewer.png" width="300"/>
+<img src="/docs/img/6_leaderboard.png" width="300"/>
+<img src="/docs/img/7_settings_resources.png" width="300"/>
+<img src="/docs/img/8_settings_cores.png" width="300"/>
+<img src="/docs/img/9_background_folding.png" width="300"/>
+<img src="/docs/img/10_pc_validation.png" width="300"/>
 
 </p>
 </details>
@@ -69,7 +71,7 @@ Then sign the IPA with your own certificate and install it, for example with Sid
 All of it is described in [docs/building.md](docs/building.md).
 
 **No Folding@home binaries are in this repository.** The build downloads the cores from Folding@home's servers and checks
-their SHA-256. A finished IPA does contain them, so don't pass it on: the cores have
+their SHA-256. A finished IPA does contain them, so don't distribute it further. The cores have
 [a license of their own](https://ftp.riken.jp/Linux/gentoo-portage/licenses/FAH-EULA-2014), which doesn't allow that.
 
 ## Using it
