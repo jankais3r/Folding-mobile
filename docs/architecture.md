@@ -12,7 +12,6 @@ only functions of iOS that Apple's headers document.
 | `tools` | what the build runs: download the cores, convert them, check that iOS will load the result |
 | `gpu` | OpenCL on Metal, the check of the GPU's double precision, and the Windows runtime |
 | `verify` | the scripts for a Windows PC that calculate a unit again |
-| `testflight` | what `build_testflight.sh` needs besides |
 
 ## The app's sources
 
@@ -52,15 +51,15 @@ Documents/
 
 A folder without `unit.json` is a unit that somebody copied there. The app folds it, but never sends its results.
 
-## A unit's way
+## Work Unit Lifecycle
 
 1. `Engine.getWork` asks an assignment server for a unit and downloads it from the work server ([network](network.md)).
-   If the assignment names a core that isn't in this build, the unit goes back at once.
+   If the assignment names a core that isn't in this build, the unit is returned immediately.
 2. `Engine.startFolding` or `startGPU` takes the unit that is due first and starts its core
    ([CPU](cpu-cores.md), [GPU](gpu-cores.md)).
-3. The core writes its progress into files, and the app reads them every two seconds. The step in between comes from the
+3. The core writes its progress into log files, and the app reads them every two seconds. The step in between comes from the
    core's memory (CPU) or from MetalCL (GPU).
-4. The core ends with an exit code. 100 means that the unit is finished. 102 means that it was stopped and goes on from its
-   checkpoint later. After some others the unit can't be completed, and goes back to the server.
+4. The core ends with an exit code. 100 means that the unit is finished. 102 means that it was stopped and it can continue from its
+   checkpoint later.
 5. If the core has passed the [check on a PC](verification.md), `FahNet.upload` sends the results. The unit's folder is
    deleted, and the unit goes into the history.

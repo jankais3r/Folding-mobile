@@ -36,12 +36,12 @@ This describes the software that calculates, not the device. Before you hand out
 [their rules](https://foldingathome.org/faq/rules) ask not to redistribute modified clients that misrepresent themselves to
 the assignment server.
 
-## Which core a unit needs
+## Which core a work unit needs
 
 The assignment names the exact core package. The desktop client downloads it. The app can't, because iOS runs only what was
 signed with it. So it compares the package's SHA-256, or its version and address if there is none, with the cores in the
-build. If they differ, the unit goes back at once, for another client to take. Settings > Cores shows which versions
-Folding@home assigned last.
+build. If they differ, the unit is dumped immediately, for another client to take. Settings > Cores shows which core versions
+Folding@home servers assigned last.
 
 ## Size of the CPU units
 

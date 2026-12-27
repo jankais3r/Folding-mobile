@@ -104,14 +104,14 @@ time.
 The thread that does this allocates no memory and writes no log while the others are suspended: one of them could hold the
 lock for that.
 
-### The current step
+### Precise progress reporting
 
-The core writes its progress in whole percent, which can take many minutes. But GROMACS calls a function of the core after
+The core writes its progress every whole percent point, which can take many minutes. But GROMACS calls a function of the core after
 each step (`fcReportProgress`). The conversion replaces that function's first instruction with a jump to four instructions
 in the unused space before the code. They store the step in four unused bytes of the core's data, run the instruction that
 was replaced, and jump back. A mark (`FAHSTEP1`) tells the shim where these bytes are, and `fahshim_step()` returns them.
 
-If the function isn't there or begins in another way, the conversion leaves it alone, and the app shows the coarser
+If the function isn't there or begins in another way, the conversion leaves it alone, and the app shows a coarser
 progress.
 
 ### Next to a GPU unit
@@ -125,8 +125,8 @@ Two things change when the core shares the device with a GPU unit. Both were mea
   call can cost 10 ms. So the shim answers `sched_yield` without doing anything, and tells OpenMP to let threads sleep after
   1 ms (`KMP_BLOCKTIME=1`).
 
-## What this way can't do
+## Limitations
 
 - A core that crashes takes the app with it. The desktop client only sees a dead process and starts it again.
 - A core that is newer than the ones in the app can't be downloaded: iOS runs only code that was signed with the app. The
-  app has to be built again. Until then such units go back to the server.
+  app has to be built again to include the new core. Until then, work units based on the new core are returned back to the server.

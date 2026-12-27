@@ -1,4 +1,4 @@
-# When and how hard the app folds
+# When and how much the app folds
 
 ## Charger and start
 
@@ -38,7 +38,7 @@ iOS tells apps one of four thermal states: nominal, fair, serious, critical. Wit
 ## The screen
 
 Locking the device suspends the app, so the app keeps the screen on while it folds. After the time you set, it covers
-everything with black (`Dimmer.swift`). On an OLED screen, black pixels are off. The few numbers that it shows move around, so
+everything with black (`Dimmer.swift`). On an OLED screen, black pixels are off. The live metrics numbers that stay on, when enabled, move around, so
 that they don't burn in.
 
 ## In the background
@@ -49,11 +49,11 @@ iOS suspends an app shortly after it has left the screen.
 GPU unit is paused. The app also asks iOS for a background task on external power (`BGProcessingTask`). If iOS grants one, a CPU
 unit folds until iOS ends it.
 
-**With** it, the app opens a picture-in-picture window that shows the metrics, which keeps the app running
-(`Background.swift`). Two limits remain:
+**With** "Continue folding while backgrounded", the app opens a picture-in-picture window that shows the metrics, which keeps the app running
+(`Background.swift`). Two limitations remain:
 
 - **CPU:** iOS ends an app whose threads are too busy in the background. So the CPU limit is at most 35% there. If iOS ended
-  the app within five minutes all the same, the limit becomes much lower from then on.
+  the app within five minutes regardless, the limit becomes much lower from then on.
 - **GPU:** Apple doesn't promise GPU work in the background. The app pauses the unit, sends small pieces of work that nothing
   depends on, and resumes the unit once these have gone through for a while. If that went without a failure, the unit isn't
   paused the next times. If iOS refuses, it stays paused until the app is back on the screen.
