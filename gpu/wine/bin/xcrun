@@ -1,0 +1,22 @@
+#!/bin/sh
+# What Madeira's scripts ask xcrun for, without Xcode: Command Line Tools and an iPhoneOS SDK on a Mac, clang and lld
+# on Linux. IOS_SDK=<iPhoneOS*.sdk>, IOS_MIN=17.0.
+MIN=${IOS_MIN:-17.0}
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+while :; do case "$1" in
+  -sdk|--sdk) shift 2 ;;
+  --show-sdk-path) echo "$IOS_SDK"; exit ;;
+  --show-sdk-version) basename "$IOS_SDK" .sdk | sed 's/iPhoneOS//'; exit ;;
+  -f|--find) command -v "$2"; exit ;;
+  *) break ;; esac; done
+tool=$1; shift
+if [ "$(uname)" = Darwin ]; then LINK=""; LLVM=""; else
+  LINK="--start-no-unused-arguments --ld-path=$(command -v ld64.lld || command -v ld64.lld-18) -mlinker-version=711 --end-no-unused-arguments"; LLVM=llvm-
+fi
+case "$tool" in
+  # shellcheck disable=SC2086
+  clang|clang++) exec "$tool" -target "arm64-apple-ios$MIN" $LINK -include "$HERE/ios_sdk_compat.h" "$@" ;;
+  ar|nm|ranlib|strip) exec "$LLVM$tool" "$@" ;;
+  libtool) [ -z "$LLVM" ] && exec /usr/bin/libtool "$@"; exec "$(command -v llvm-libtool-darwin || command -v llvm-libtool-darwin-18)" "$@" ;;
+  *) exec "$tool" "$@" ;;
+esac

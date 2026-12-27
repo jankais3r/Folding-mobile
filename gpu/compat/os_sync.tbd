@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1336
+exports:
+  - targets:     [ arm64-ios ]
+    symbols:     [ _os_sync_wait_on_address, _os_sync_wait_on_address_with_timeout, _os_sync_wake_by_address_all, _os_sync_wake_by_address_any ]
+...

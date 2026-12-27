@@ -1,0 +1,34 @@
+{
+  "about": "Folding@home CPU cores the build downloads from the official servers (no core binaries are kept in this repository). {version} in a URL is filled in; the build also probes for newer versions, because the servers have no listing. sha256 pins the package of the listed version. The app only folds a work unit when its assignment names exactly the bundled core package (URL version and SHA-256). windows: the same version for Windows, which the app names in the ZIP for the check on a PC (verify/).",
+  "cores": [
+    {
+      "type": "a8",
+      "url": "https://cores2.foldingathome.org/fahcore-a8-osx-64bit-aarch64-{version}.tar.bz2",
+      "version": "0.0.12",
+      "sha256": "045ecffcbc2a3e04edc6d29ab6d56f7dab8fb356042e263dddd26f02a496f0b6",
+      "windows": {
+        "url": "https://cores2.foldingathome.org/fahcore-a8-win-64bit-avx2_256-{version}.tar.bz2",
+        "sha256": "24eaa62134c98cf00355fca9251e803f1f06a0a2c510b34a29729b59a9149659"
+      }
+    },
+    {
+      "type": "a9",
+      "url": "https://cores2.foldingathome.org/gromacs-core-a9/macos-12-arm64/cpu-neon-release/fahcore-a9-macos-12-arm64-cpu-neon-release-{version}.tar.bz2",
+      "version": "0.0.12",
+      "sha256": "95762b23328aee10464e493e9917f5b5473f7f30119375d2d3315f0c8a1087f2",
+      "windows": {
+        "url": "https://cores2.foldingathome.org/gromacs-core-a9/windows-10-64bit/cpu-avx2_256-release/fahcore-a9-windows-10-64bit-cpu-avx2_256-release-{version}.tar.bz2",
+        "sha256": "01e2a137feb3056d057f2f7538f96884911c18595dcc13dedc7436ce35ea7ad2"
+      }
+    }
+  ],
+  "not_yet": [
+    {
+      "type": "aa",
+      "url": "https://cores.foldingathome.org/gromacs-core-aa/macos-12-arm64/cpu-neon-release/0xaa-{version}/Core_aa.fah",
+      "version": "0.0.5",
+      "sha256": "85cf5e343fd6acda254879a2da7921429449200e2d3ea157a6be91409d449fbf",
+      "why": "Its macOS build loads OpenSSL's 'legacy' module from the build machine's path and aborts at startup without it (the unconverted core does the same on a Mac). Supporting it means converting and bundling its legacy.dylib and pointing OPENSSL_MODULES at it. Until then aa work is returned to the server."
+    }
+  ]
+}

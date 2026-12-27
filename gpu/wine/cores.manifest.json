@@ -1,0 +1,17 @@
+{
+  "about": "Folding@home GPU cores that build_ios.sh downloads from the official servers with GPU_WINE=1 (no core binaries are kept in this repository). As in ../../cores.manifest.json.",
+  "cores": [
+    {
+      "type": "28",
+      "url": "https://cores.foldingathome.org/openmm-core-28/windows-10-64bit/release/fahcore-28-windows-10-64bit-release-{version}.tar.bz2",
+      "version": "8.3.1",
+      "sha256": "2c024d89ef9412195afa2bc1a547afb583340ce247ccd49765a39533be579b46"
+    },
+    {
+      "type": "27",
+      "url": "https://cores.foldingathome.org/openmm-core-27/windows-10-64bit/release/fahcore-27-windows-10-64bit-release-{version}.tar.bz2",
+      "version": "8.2.1",
+      "sha256": "a893c47af7f86de1950edfac0939900a941b964d2b2e768d6c01b094fbd1fd6e"
+    }
+  ]
+}

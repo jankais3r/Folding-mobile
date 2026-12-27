@@ -1,0 +1,1611 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 37a1726..6d31116 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -81,7 +81,7 @@ target_compile_options(downgrade PRIVATE -include ${CMAKE_SOURCE_DIR}/${LLDG}/co
+ 
+ add_library(MetalCLCompiler SHARED
+   ${CORE}/compiler/compiler.cc ${CORE}/compiler/options.cc ${CORE}/compiler/frontend.cc ${CORE}/compiler/air_lower.cc
+-  ${CORE}/compiler/air_ops.cc ${CORE}/compiler/generic.cc ${CORE}/compiler/matrix.cc ${CORE}/compiler/spirv.cc ${CORE}/compiler/fp64.cc ${CORE}/compiler/metallib.cc ${GEN}/embed.S)
++  ${CORE}/compiler/air_ops.cc ${CORE}/compiler/generic.cc ${CORE}/compiler/matrix.cc ${CORE}/compiler/spirv.cc ${CORE}/compiler/fp64.cc ${CORE}/compiler/integers.cc ${CORE}/compiler/metallib.cc ${GEN}/embed.S)
+ set_source_files_properties(${CORE}/compiler/spirv.cc PROPERTIES COMPILE_OPTIONS "-I${CMAKE_SOURCE_DIR}/vendor/spirv-headers")
+ set_source_files_properties(${CORE}/compiler/metallib.cc PROPERTIES COMPILE_OPTIONS "-I${CMAKE_SOURCE_DIR}/${LLDG}/include;-I${CMAKE_SOURCE_DIR}/${LLDG}/common")
+ target_compile_definitions(MetalCLCompiler PRIVATE METALCL_VERSION="${PROJECT_VERSION}")
+@@ -96,7 +96,7 @@ set_target_properties(MetalCLCompiler PROPERTIES INSTALL_NAME_DIR "@rpath")
+ 
+ # --- Runtime ----------------------------------------------------------------------------
+ set(RT ${CORE}/runtime)
+-set(RUNTIME ${RT}/api.mm ${RT}/client.mm ${RT}/device.mm ${RT}/context.mm ${RT}/queue.mm ${RT}/memory.mm ${RT}/svm.mm ${RT}/enqueue.mm ${RT}/command_buffer.mm ${RT}/image.mm ${RT}/gl_sharing.mm ${RT}/external.mm ${RT}/direct3d.mm ${RT}/program.mm ${RT}/printf.cc ${RT}/cache.cc)
++set(RUNTIME ${RT}/api.mm ${RT}/client.mm ${RT}/device.mm ${RT}/context.mm ${RT}/queue.mm ${RT}/limit.mm ${RT}/times.mm ${RT}/memory.mm ${RT}/svm.mm ${RT}/enqueue.mm ${RT}/command_buffer.mm ${RT}/image.mm ${RT}/gl_sharing.mm ${RT}/external.mm ${RT}/direct3d.mm ${RT}/program.mm ${RT}/printf.cc ${RT}/cache.cc)
+ add_custom_command(
+   OUTPUT ${GEN}/dispatch.inc
+   COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tools/gen/gen_dispatch.py ${CMAKE_SOURCE_DIR}/vendor/opencl-headers/CL/cl_icd.h ${RUNTIME} > ${GEN}/dispatch.inc
+diff --git a/docs/decisions/0005-metal-workarounds.md b/docs/decisions/0005-metal-workarounds.md
+index accd9e8..40ca69f 100644
+--- a/docs/decisions/0005-metal-workarounds.md
++++ b/docs/decisions/0005-metal-workarounds.md
+@@ -17,4 +17,5 @@ removing the workaround. Seen on an Apple M6 with macOS 27.3.
+ | Constants are aligned to 32 bytes at most | Larger ones whose address is observed go in the program's buffer | CTS `basic`, `kernel_memory_alignment_constant` |
+ | In a private variable that starts with a vector of bytes, such as `uchar4 a[8]` or a structure of them, part of the index of a single byte is dropped | Private variables that hold anything smaller than a word are declared as words (`widenPrivateBytes`) | `tests/gpu/memory_types.c`: half or more of the bytes were wrong. Apple's OpenCL is right. |
+ | A vector of bytes in private memory is loaded and stored byte by byte | The same, and the access is made of words too | `uchar16 t[4]` took 2.5 times as long as with Apple's OpenCL, and takes the same now |
++| On an M1 Max, the Metal compiler crashes (`XPC_ERROR_CONNECTION_INTERRUPTED`) or hangs on kernels whose functions pass and return doubles or vectors of three or more 64-bit integers, on some that freeze doubles, and on a freeze of a vector of booleans or of three or more 64-bit integers. It seems to make such a freeze itself of several small ones whose operands come from one load or phi. An M6 takes them all. | Doubles go through as their bits, and vectors of three or more one by one (`doublesAsBits`); functions with a freeze and such vectors are split into scalars (`freezesWide`) | CTS with doubles, macOS 27.3: `math_brute_force`, `conversions`, `commonfns`, `geometrics`, `half`, `contractions` |
+ | A large loop body with hundreds of `switch` statements crashes the Metal compiler (`XPC_ERROR_CONNECTION_INTERRUPTED`) | None in general; Apple's OpenCL fails on it too. libclc's `shuffle` was written that way, so we have our own (`shuffle.cl`). | 16 calls of a 16-way `switch` on a `uchar16`, in a loop |
+diff --git a/src/core/compiler/air_lower.cc b/src/core/compiler/air_lower.cc
+index 23c8b40..2be3b5d 100644
+--- a/src/core/compiler/air_lower.cc
++++ b/src/core/compiler/air_lower.cc
+@@ -23,9 +23,11 @@
+ #include "llvm/Transforms/Scalar/GVN.h"
+ #include "llvm/Transforms/Scalar/InferAddressSpaces.h"
+ #include "llvm/Transforms/Scalar/SROA.h"
++#include "llvm/Transforms/Scalar/Scalarizer.h"
+ #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+ #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+ #include "llvm/Transforms/Utils/Cloning.h"
++#include "llvm/Transforms/Utils/LowerSwitch.h"
+ #include "llvm/IR/DebugInfo.h"
+ #include "llvm/ADT/SCCIterator.h"
+ #include "llvm/Analysis/CallGraph.h"
+@@ -1034,6 +1036,15 @@ void Lower::dropNoUndef() {
+   }
+ }
+ 
++struct SplitWide : PassInfoMixin<SplitWide> {
++  PreservedAnalyses run(Function &f, FunctionAnalysisManager &am) {
++    if (!freezesWide(f)) return PreservedAnalyses::all();
++    ScalarizerPassOptions o;
++    o.ScalarizeLoadStore = true;
++    return ScalarizerPass(o).run(f, am);
++  }
++};
++
+ bool Lower::run() {
+   for (GlobalVariable &g : M.globals()) // SPIR-V does not say so itself
+     if (g.getAddressSpace() == kConstant && g.hasInitializer()) g.setConstant(true);
+@@ -1094,7 +1105,11 @@ bool Lower::run() {
+   });
+   std::string why;
+   if (!lateDouble(M, why) || !lowerAtomics(M, why) || !lowerIntrinsics(M, O.fast_math, why)) return fail(why);
++  doublesAsBits(M);
++  passes([&](PassBuilder &, ModulePassManager &mpm) { mpm.addPass(createModuleToFunctionPassAdaptor(LowerSwitchPass())); }); // for the next
++  legalizeIntegers(M); // before SplitWide, which looks for 64-bit ones
+   passes([&](PassBuilder &, ModulePassManager &mpm) {
++    mpm.addPass(createModuleToFunctionPassAdaptor(SplitWide()));
+     mpm.addPass(createModuleToFunctionPassAdaptor(DCEPass()));
+     mpm.addPass(GlobalDCEPass());
+     mpm.addPass(StripDeadPrototypesPass());
+diff --git a/src/core/compiler/air_ops.cc b/src/core/compiler/air_ops.cc
+index 4b0ed68..aeca160 100644
+--- a/src/core/compiler/air_ops.cc
++++ b/src/core/compiler/air_ops.cc
+@@ -434,7 +434,7 @@ bool lowerWideAtomics(Module &m, std::string &why) {
+ // --- Intrinsics ------------------------------------------------------------------------
+ 
+ namespace {
+-// AIR's math functions exist for one to four components.
++// AIR's math functions exist for one to four components. Of 64-bit integers we use two at most (freezesWide).
+ Value *callAir(Module &m, IRBuilder<> &b, const Twine &name, Type *ret, ArrayRef<Value *> args) {
+   auto *v = dyn_cast<FixedVectorType>(args[0]->getType());
+   auto one = [&](ArrayRef<Value *> a, Type *r) {
+@@ -442,7 +442,7 @@ Value *callAir(Module &m, IRBuilder<> &b, const Twine &name, Type *ret, ArrayRef
+     for (Value *x : a) ts.push_back(x->getType());
+     return b.CreateCall(airFunction(m, name + "." + typeName(a[0]->getType()), r, ts, true), a);
+   };
+-  if (!v || v->getNumElements() <= 4) return one(args, ret);
++  if (!v || v->getNumElements() <= (v->getScalarSizeInBits() == 64 ? 2 : 4)) return one(args, ret);
+   Value *out = PoisonValue::get(ret);
+   for (unsigned i = 0; i < v->getNumElements(); i++) {
+     SmallVector<Value *, 3> a;
+diff --git a/src/core/compiler/air_private.h b/src/core/compiler/air_private.h
+index 6610a31..175a721 100644
+--- a/src/core/compiler/air_private.h
++++ b/src/core/compiler/air_private.h
+@@ -17,6 +17,9 @@ void defineConversions(llvm::Module &m); // before optimizing
+ bool lowerIntrinsics(llvm::Module &, bool fast_math, std::string &why);
+ void guardPrivateReads(llvm::Function &);
+ 
++// Integers that Metal's compiler does not take, to those that it does (integers.cc): last, as the optimizer makes them.
++void legalizeIntegers(llvm::Module &);
++
+ // The generic address space (generic.cc): built-ins that take generic pointers, defined before
+ // the kernel library is linked, and what inlining leaves of generic pointers, after it.
+ void dispatchGeneric(llvm::Module &, llvm::function_ref<bool(llvm::StringRef)> available);
+@@ -26,6 +29,8 @@ bool lowerGeneric(llvm::Module &, std::string &why);
+ // linked; and what the optimizer makes of them again later, which needs no library.
+ bool softenDouble(llvm::Module &, std::string &why);
+ bool lateDouble(llvm::Module &, std::string &why);
++void doublesAsBits(llvm::Module &); // after both, what is left: Metal's compiler crashes on it
++bool freezesWide(const llvm::Function &); // and on this, unless the vectors are taken apart
+ 
+ // Declares an AIR function: `pure` ones neither touch memory nor depend on other threads.
+ llvm::FunctionCallee airFunction(llvm::Module &, const llvm::Twine &name, llvm::Type *ret, llvm::ArrayRef<llvm::Type *> args, bool pure);
+diff --git a/src/core/compiler/fp64.cc b/src/core/compiler/fp64.cc
+index 59b9a25..df017cc 100644
+--- a/src/core/compiler/fp64.cc
++++ b/src/core/compiler/fp64.cc
+@@ -397,4 +397,149 @@ private:
+ bool softenDouble(Module &m, std::string &why) { return Soft(m, false).run(why); }
+ bool lateDouble(Module &m, std::string &why) { return Soft(m, true).run(why); }
+ 
++static bool manyOf(const Type *t) { return isa<FixedVectorType>(t) && cast<FixedVectorType>(t)->getNumElements() > 2; }
++// On an M1, Metal's compiler crashes on a freeze of these.
++static bool wideLongs(const Type *t) { return manyOf(t) && t->getScalarType()->isIntegerTy(64); }
++
++// What is left of doubles after lateDouble: functions that were not inlined pass and return them, and LLVM's optimizer
++// freezes them, and the library has tables. On an M1, Metal's compiler crashes on kernels with these. Their bits go
++// through instead. Vectors of more than two go through one by one, and come back in private memory, because it crashes on
++// most functions that take and return those too.
++void doublesAsBits(Module &m) {
++  LLVMContext &c = m.getContext();
++  auto as = [&](Type *t) { return t->getScalarType()->isDoubleTy() ? t->getWithNewType(Type::getInt64Ty(c)) : t; };
++  auto recast = [](Instruction *before, Value *v, Type *t) -> Value * {
++    if (v->getType() == t) return v;
++    if (auto *b = dyn_cast<BitCastInst>(v); b && b->getOperand(0)->getType() == t) return b->getOperand(0);
++    return CastInst::Create(Instruction::BitCast, v, t, "", before->getIterator());
++  };
++  for (Function &f : make_early_inc_range(m)) {
++    if (f.isDeclaration() || !f.hasLocalLinkage()) continue;
++    // A wide vector is as many parameters as it has elements, and a wide result is a pointer to it. Other vectors of
++    // more than two in these functions go through the same way.
++    Type *result = as(f.getReturnType());
++    bool by_pointer = wideLongs(result);
++    AttributeList of = f.getAttributes();
++    SmallVector<Type *, 16> params;
++    SmallVector<AttributeSet, 16> sets;
++    bool same = result == f.getReturnType() && !by_pointer;
++    for (Argument &a : f.args()) {
++      Type *t = as(a.getType());
++      bool wide = manyOf(t);
++      same &= t == a.getType() && !wideLongs(t);
++      params.append(wide ? cast<FixedVectorType>(t)->getNumElements() : 1, wide ? t->getScalarType() : t);
++      // An attribute of a double can be one that an integer must not have.
++      sets.resize(params.size(), t == a.getType() && !wide ? of.getParamAttrs(a.getArgNo()) : AttributeSet());
++    }
++    if (same || !all_of(f.users(), [&](User *u) { return isa<CallInst>(u) && cast<CallInst>(u)->getCalledFunction() == &f; })) continue;
++    if (by_pointer) params.push_back(PointerType::get(c, 0)), sets.push_back(AttributeSet());
++    auto *type = FunctionType::get(by_pointer ? Type::getVoidTy(c) : result, params, false);
++    Function *n = Function::Create(type, f.getLinkage(), f.getAddressSpace(), "", &m);
++    n->takeName(&f);
++    n->setCallingConv(f.getCallingConv());
++    n->setAttributes(AttributeList::get(c, of.getFnAttrs(), result == f.getReturnType() && !by_pointer ? of.getRetAttrs() : AttributeSet(), sets));
++    if (by_pointer) {
++      n->setMemoryEffects(n->getMemoryEffects() | MemoryEffects::argMemOnly(ModRefInfo::Mod));
++      n->removeFnAttr(Attribute::Speculatable);
++    }
++    n->splice(n->end(), &f);
++    Instruction *first = &*n->getEntryBlock().getFirstInsertionPt();
++    unsigned at = 0;
++    for (Argument &a : f.args()) {
++      Type *t = as(a.getType());
++      Value *v;
++      if (manyOf(t)) {
++        v = PoisonValue::get(t);
++        IRBuilder<> b(first);
++        for (unsigned k = 0; k < cast<FixedVectorType>(t)->getNumElements(); k++) v = b.CreateInsertElement(v, n->getArg(at++), k);
++      } else {
++        v = n->getArg(at++);
++        v->takeName(&a);
++      }
++      a.replaceAllUsesWith(recast(first, v, a.getType()));
++    }
++    for (BasicBlock &b : *n)
++      if (auto *r = dyn_cast<ReturnInst>(b.getTerminator()); r && r->getReturnValue()) {
++        Value *v = recast(r, r->getReturnValue(), result);
++        if (!by_pointer) {
++          r->setOperand(0, v);
++          continue;
++        }
++        IRBuilder<> ir(r);
++        for (unsigned k = 0; k < cast<FixedVectorType>(result)->getNumElements(); k++)
++          ir.CreateStore(ir.CreateExtractElement(v, k), ir.CreateConstInBoundsGEP1_64(ir.getInt64Ty(), n->getArg(at), k));
++        ir.CreateRetVoid();
++        r->eraseFromParent();
++      }
++    for (User *u : make_early_inc_range(f.users())) {
++      auto *call = cast<CallInst>(u);
++      IRBuilder<> b(call);
++      SmallVector<Value *, 16> args;
++      for (Value *a : call->args()) {
++        Type *t = as(a->getType());
++        Value *v = recast(call, a, t);
++        if (!manyOf(t)) args.push_back(v);
++        else
++          for (unsigned k = 0; k < cast<FixedVectorType>(t)->getNumElements(); k++) args.push_back(b.CreateExtractElement(v, k));
++      }
++      if (by_pointer) {
++        IRBuilder<> e(&*call->getFunction()->getEntryBlock().getFirstInsertionPt());
++        args.push_back(e.CreateAlloca(ArrayType::get(e.getInt64Ty(), cast<FixedVectorType>(result)->getNumElements())));
++      }
++      CallInst *r = b.CreateCall(type, n, args);
++      r->setCallingConv(call->getCallingConv());
++      Value *v = r;
++      if (by_pointer) {
++        v = PoisonValue::get(result);
++        for (unsigned k = 0; k < cast<FixedVectorType>(result)->getNumElements(); k++)
++          v = b.CreateInsertElement(v, b.CreateLoad(b.getInt64Ty(), b.CreateConstInBoundsGEP1_64(b.getInt64Ty(), args.back(), k)), k);
++      }
++      if (!call->use_empty()) call->replaceAllUsesWith(recast(call, v, call->getType()));
++      call->eraseFromParent();
++    }
++    f.eraseFromParent();
++  }
++  for (Function &f : m)
++    for (Instruction &i : make_early_inc_range(instructions(f))) {
++      auto *z = dyn_cast<FreezeInst>(&i);
++      if (!z) continue;
++      Type *t = as(z->getType());
++      if (t == z->getType()) continue;
++      Value *bits = IRBuilder<>(z).CreateFreeze(recast(z, z->getOperand(0), t));
++      for (User *u : make_early_inc_range(z->users())) // most take the bits
++        if (u->getType() == bits->getType() && isa<BitCastInst>(u)) u->replaceAllUsesWith(bits);
++      if (!z->use_empty()) z->replaceAllUsesWith(recast(z, bits, z->getType()));
++      z->eraseFromParent();
++    }
++  for (Function &f : m)
++    for (Instruction &i : instructions(f)) // there and back
++      if (auto *b = isa<BitCastInst>(i) ? dyn_cast<BitCastInst>(i.getOperand(0)) : nullptr; b && b->getOperand(0)->getType() == i.getType())
++        i.replaceAllUsesWith(b->getOperand(0));
++  for (GlobalVariable &g : make_early_inc_range(m.globals())) {
++    auto *table = g.hasInitializer() ? dyn_cast<ConstantDataArray>(g.getInitializer()) : nullptr;
++    if (!table || !table->getElementType()->isDoubleTy() || !g.hasLocalLinkage()) continue;
++    SmallVector<uint64_t, 64> words;
++    for (unsigned i = 0; i < table->getNumElements(); i++) words.push_back(table->getElementAsAPFloat(i).bitcastToAPInt().getZExtValue());
++    Constant *w = ConstantDataArray::get(c, words);
++    auto *n = new GlobalVariable(m, w->getType(), g.isConstant(), g.getLinkage(), w, "", &g, g.getThreadLocalMode(), g.getAddressSpace());
++    n->copyAttributesFrom(&g);
++    n->takeName(&g);
++    g.replaceAllUsesWith(n);
++    g.eraseFromParent();
++  }
++}
++
++// On an M1, Metal's compiler also crashes on a freeze of a vector of booleans, or of three or more 64-bit integers. Doing
++// these one by one is not enough: its optimizer moves a freeze up to what the value was taken from, such as a load or a
++// value of a loop. So functions with a freeze and such vectors have to do without vectors.
++bool freezesWide(const Function &f) {
++  auto wide = [](const Type *t) { return wideLongs(t) || (t->isVectorTy() && t->isIntOrIntVectorTy(1)); };
++  bool freezes = false, vectors = false;
++  for (const Instruction &i : instructions(f)) {
++    freezes |= isa<FreezeInst>(i);
++    vectors |= wide(i.getType()) || any_of(i.operands(), [&](const Use &u) { return wide(u->getType()); });
++  }
++  return freezes && vectors;
++}
++
+ } // namespace mcl
+diff --git a/src/core/compiler/frontend.cc b/src/core/compiler/frontend.cc
+index b6b01b5..85e7354 100644
+--- a/src/core/compiler/frontend.cc
++++ b/src/core/compiler/frontend.cc
+@@ -44,6 +44,14 @@ __MCL_BFLOAT16(8)
+ __MCL_BFLOAT16(16)
+ #undef __MCL_BFLOAT16
+ #endif
++// Clang looks for a built-in function only where nothing of its name is declared. Without 64-bit atomics OpenMM adds
++// an atom_add of its own for 64 bits, and goes on using the one for 32.
++#ifndef cl_khr_int64_base_atomics
++int __attribute__((overloadable)) atom_add(volatile __global int *, int);
++uint __attribute__((overloadable)) atom_add(volatile __global uint *, uint);
++int __attribute__((overloadable)) atom_add(volatile __local int *, int);
++uint __attribute__((overloadable)) atom_add(volatile __local uint *, uint);
++#endif
+ )";
+ static const char kFeatures[] =
+     ",+__opencl_c_3d_image_writes,+__opencl_c_atomic_order_acq_rel,+__opencl_c_atomic_order_seq_cst,"
+@@ -54,6 +62,20 @@ static const char kFeatures[] =
+     "+__opencl_c_ext_fp32_local_atomic_min_max,+__opencl_c_work_group_collective_functions,+__opencl_c_program_scope_global_variables,+__opencl_c_generic_address_space,+__opencl_c_pipes,+__opencl_c_device_enqueue,+__opencl_c_fp64";
+ 
+ namespace {
++// METALCL_HIDE_EXTENSIONS (runtime/device.mm) for the program's own #ifdefs: a kernel that tests for the
++// extension's macro must see what the device's list says, or it uses what was hidden from the host.
++std::string hiddenExtensions() {
++  const char *setting = getenv("METALCL_HIDE_EXTENSIONS");
++  std::string all(setting ? setting : ""), s;
++  for (size_t i = 0, j; i < all.size(); i = j + 1) {
++    j = std::min(all.find(',', i), all.size());
++    std::string name = all.substr(i, j - i);
++    if (!name.empty()) s += ",-" + name;
++    if (name == "cl_khr_fp64") s += ",-__opencl_c_fp64";
++  }
++  return s;
++}
++
+ // A Windows program's files: backslashes, and drives as Wine has them. The front end sees
+ // "C:\\dir\\a.h" as a relative name, so the drive can come after a directory of ours.
+ struct WindowsPaths : llvm::vfs::ProxyFileSystem {
+@@ -83,7 +105,7 @@ std::unique_ptr<llvm::Module> compileSource(llvm::LLVMContext &ctx, const std::s
+                                             std::string &log) {
+   std::string std_ = opt.cl_std.empty() ? "CL1.2" : opt.cl_std;
+   bool v3 = std_[2] >= '2'; // 2.0 has what 3.0 makes features
+-  std::string exts = std::string("-cl-ext=-all,") + kExtensions + (v3 ? kFeatures : "");
++  std::string exts = std::string("-cl-ext=-all,") + kExtensions + (v3 ? kFeatures : "") + hiddenExtensions();
+   std::vector<std::string> args = {"-triple", "spir64-unknown-unknown", "-emit-llvm-bc", "-disable-llvm-passes", "-O2",
+                                    "-x", "cl", "-cl-std=" + std_, exts, "-fdeclare-opencl-builtins",
+                                    "-finclude-default-header", "-internal-isystem", "/__mcl/include", "-nobuiltininc",
+diff --git a/src/core/compiler/integers.cc b/src/core/compiler/integers.cc
+new file mode 100644
+index 0000000..6d2594f
+--- /dev/null
++++ b/src/core/compiler/integers.cc
+@@ -0,0 +1,310 @@
++// Integers of the sizes that Metal's compiler takes: 1, 8, 16, 32 and 64 bits.
++//
++// OpenCL C has no others, but LLVM's optimizer makes them. It shrinks what a switch or a comparison tests to the bits
++// that matter, which for the zero test of a double's bits are 63. And it knows the high half of a 64-bit multiplication
++// however that is written, and makes it a 128-bit one, shifted down (AggressiveInstCombine's foldMulHigh). Software
++// doubles are full of both, and Metal's compiler crashes on them: "XPC_ERROR_CONNECTION_INTERRUPTED". Values of other
++// sizes are kept here in the next larger one, zero-extended, and larger ones than 64 bits in two halves. The few 64-bit
++// AIR functions that software doubles alone use are written out too, with 32-bit ones or none.
++//
++// This runs after everything that optimizes, or it would come back.
++#include "air_private.h"
++#include "llvm/ADT/PostOrderIterator.h"
++#include "llvm/Analysis/ConstantFolding.h"
++#include "llvm/Analysis/InstSimplifyFolder.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/PatternMatch.h"
++#include "llvm/Transforms/Utils/Local.h"
++#include <map>
++
++using namespace llvm;
++
++namespace mcl {
++
++namespace {
++
++struct Builder : IRBuilder<InstSimplifyFolder> { // before an instruction
++  explicit Builder(Instruction *i) : IRBuilder(i->getContext(), InstSimplifyFolder(i->getDataLayout())) { SetInsertPoint(i); }
++};
++
++unsigned intBits(Type *t) { return t->isIntOrIntVectorTy() ? t->getScalarSizeInBits() : 0; }
++
++// The high half of an unsigned 64-bit multiplication, from 32-bit ones.
++Value *highHalf(Builder &b, Value *x, Value *y) {
++  Constant *low = ConstantInt::get(x->getType(), 0xffffffff);
++  Value *x0 = b.CreateAnd(x, low), *x1 = b.CreateLShr(x, 32), *y0 = b.CreateAnd(y, low), *y1 = b.CreateLShr(y, 32);
++  Value *a = b.CreateMul(x0, y1), *c = b.CreateMul(x1, y0);
++  Value *mid = b.CreateAdd(b.CreateLShr(b.CreateMul(x0, y0), 32), b.CreateAdd(b.CreateAnd(a, low), b.CreateAnd(c, low)));
++  return b.CreateAdd(b.CreateMul(x1, y1), b.CreateAdd(b.CreateLShr(mid, 32), b.CreateAdd(b.CreateLShr(a, 32), b.CreateLShr(c, 32))));
++}
++
++// --- 64-bit AIR functions -----------------------------------------------------------------
++
++void expandCalls(Module &m) {
++  for (Function &f : make_early_inc_range(m)) {
++    StringRef n = f.getName();
++    if (!f.isDeclaration() || !n.starts_with("air.") || !n.ends_with("i64") || intBits(f.getReturnType()) != 64) continue;
++    bool sg = n.contains(".s."), high = n.starts_with("air.mul_hi."), least = n.starts_with("air.min."), most = n.starts_with("air.max.");
++    bool zeros = n.starts_with("air.clz.");
++    if (!high && !least && !most && !zeros) continue;
++    for (User *u : make_early_inc_range(f.users())) {
++      auto *c = dyn_cast<CallInst>(u);
++      if (!c || c->getCalledFunction() != &f) continue;
++      Builder b(c);
++      Value *x = c->getArgOperand(0), *y = c->getArgOperand(1), *r;
++      Type *t = x->getType();
++      Constant *zero = Constant::getNullValue(t);
++      if (zeros) {
++        Type *i32 = t->getWithNewType(b.getInt32Ty()), *i1 = b.getInt1Ty();
++        std::string name = "air.clz." + n.drop_front(8).drop_back(3).str() + "i32";
++        FunctionCallee clz = airFunction(m, name, i32, {i32, i1}, true);
++        auto count = [&](Value *v) { return b.CreateZExt(b.CreateCall(clz, {b.CreateTrunc(v, i32), b.getFalse()}), t); };
++        Value *hi = b.CreateLShr(x, 32);
++        r = b.CreateSelect(b.CreateICmpEQ(hi, zero), b.CreateAdd(count(x), ConstantInt::get(t, 32)), count(hi));
++      } else if (high) {
++        r = highHalf(b, x, y);
++        if (sg) {
++          r = b.CreateSub(r, b.CreateSelect(b.CreateICmpSLT(x, zero), y, zero));
++          r = b.CreateSub(r, b.CreateSelect(b.CreateICmpSLT(y, zero), x, zero));
++        }
++      } else {
++        r = b.CreateSelect(b.CreateICmp(least ? (sg ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_ULT) : (sg ? ICmpInst::ICMP_SGT : ICmpInst::ICMP_UGT), x, y), x, y);
++      }
++      c->replaceAllUsesWith(r);
++      c->eraseFromParent();
++    }
++  }
++}
++
++// --- More than 64 bits --------------------------------------------------------------------
++
++class Large {
++public:
++  explicit Large(Module &m) : M(m) {}
++  // Starts from what a large value becomes. What this does not know stays as it was.
++  void run() {
++    SmallVector<Instruction *, 32> work;
++    for (Function &f : M)
++      for (Instruction &i : instructions(f))
++        if (isa<TruncInst, ICmpInst>(i) && large(i.getOperand(0)->getType()) && !large(i.getType())) work.push_back(&i);
++    for (Instruction *i : work) {
++      Builder b(i);
++      Value *r = nullptr;
++      Halves x, y;
++      if (!split(i->getOperand(0), x)) continue;
++      if (auto *c = dyn_cast<ICmpInst>(i)) {
++        if (!split(c->getOperand(1), y)) continue;
++        if (c->isEquality()) {
++          Value *different = b.CreateOr(b.CreateXor(x.lo, y.lo), b.CreateXor(x.hi, y.hi));
++          r = b.CreateICmp(c->getPredicate(), different, Constant::getNullValue(different->getType()));
++        } else {
++          Value *low = b.CreateICmp(ICmpInst::getUnsignedPredicate(c->getPredicate()), x.lo, y.lo);
++          Value *high = b.CreateICmp(c->getStrictPredicate(), x.hi, y.hi);
++          r = b.CreateOr(high, b.CreateAnd(b.CreateICmpEQ(x.hi, y.hi), low));
++        }
++      } else if (intBits(i->getType()) <= 64) {
++        r = b.CreateTrunc(x.lo, i->getType());
++      }
++      if (r) i->replaceAllUsesWith(r), dead.push_back(i);
++    }
++    for (Instruction *i : dead) RecursivelyDeleteTriviallyDeadInstructions(i);
++  }
++
++private:
++  struct Halves { Value *lo = nullptr, *hi = nullptr; };
++  Module &M;
++  std::map<Value *, Halves> done;
++  SmallVector<Instruction *, 32> dead;
++
++  static bool large(Type *t) { return intBits(t) == 128; }
++
++  bool split(Value *v, Halves &r) {
++    if (auto at = done.find(v); at != done.end()) return r = at->second, true;
++    const DataLayout &dl = M.getDataLayout();
++    Type *t = v->getType()->getWithNewType(Type::getInt64Ty(M.getContext()));
++    Constant *zero = Constant::getNullValue(t);
++    if (auto *k = dyn_cast<Constant>(v)) {
++      Constant *high = ConstantFoldBinaryOpOperands(Instruction::LShr, k, ConstantInt::get(v->getType(), 64), dl);
++      r.lo = ConstantFoldCastOperand(Instruction::Trunc, k, t, dl);
++      r.hi = high ? ConstantFoldCastOperand(Instruction::Trunc, high, t, dl) : nullptr;
++      return r.lo && r.hi;
++    }
++    auto *i = dyn_cast<Instruction>(v);
++    if (!i) return false;
++    Builder b(i);
++    Halves x, y;
++    if (isa<ZExtInst, SExtInst>(i)) {
++      if (intBits(i->getOperand(0)->getType()) > 64) return false;
++      bool sg = isa<SExtInst>(i);
++      r.lo = sg ? b.CreateSExt(i->getOperand(0), t) : b.CreateZExt(i->getOperand(0), t);
++      r.hi = sg ? b.CreateAShr(r.lo, 63) : zero;
++    } else if (auto *s = dyn_cast<SelectInst>(i)) {
++      if (!split(s->getTrueValue(), x) || !split(s->getFalseValue(), y)) return false;
++      r = {b.CreateSelect(s->getCondition(), x.lo, y.lo), b.CreateSelect(s->getCondition(), x.hi, y.hi)};
++    } else if (auto *o = dyn_cast<BinaryOperator>(i)) {
++      if (!split(o->getOperand(0), x) || !split(o->getOperand(1), y)) return false;
++      const APInt *by = nullptr;
++      switch (o->getOpcode()) {
++      case Instruction::And: r = {b.CreateAnd(x.lo, y.lo), b.CreateAnd(x.hi, y.hi)}; break;
++      case Instruction::Or: r = {b.CreateOr(x.lo, y.lo), b.CreateOr(x.hi, y.hi)}; break;
++      case Instruction::Xor: r = {b.CreateXor(x.lo, y.lo), b.CreateXor(x.hi, y.hi)}; break;
++      case Instruction::Add:
++        r.lo = b.CreateAdd(x.lo, y.lo);
++        r.hi = b.CreateAdd(b.CreateAdd(x.hi, y.hi), b.CreateZExt(b.CreateICmpULT(r.lo, x.lo), t));
++        break;
++      case Instruction::Sub:
++        r.lo = b.CreateSub(x.lo, y.lo);
++        r.hi = b.CreateSub(b.CreateSub(x.hi, y.hi), b.CreateZExt(b.CreateICmpULT(x.lo, y.lo), t));
++        break;
++      case Instruction::Mul:
++        r.lo = b.CreateMul(x.lo, y.lo);
++        r.hi = b.CreateAdd(highHalf(b, x.lo, y.lo), b.CreateAdd(b.CreateMul(x.hi, y.lo), b.CreateMul(x.lo, y.hi)));
++        break;
++      case Instruction::Shl:
++      case Instruction::LShr:
++      case Instruction::AShr: {
++        if (!PatternMatch::match(o->getOperand(1), PatternMatch::m_APInt(by)) || by->uge(128)) return false;
++        const unsigned n = by->getZExtValue();
++        const bool left = o->getOpcode() == Instruction::Shl, sg = o->getOpcode() == Instruction::AShr;
++        auto down = [&](Value *a, unsigned k) { return sg ? b.CreateAShr(a, k) : b.CreateLShr(a, k); };
++        if (n == 0) r = x;
++        else if (left && n >= 64) r = {zero, b.CreateShl(x.lo, n - 64)};
++        else if (left) r = {b.CreateShl(x.lo, n), b.CreateOr(b.CreateShl(x.hi, n), b.CreateLShr(x.lo, 64 - n))};
++        else if (n >= 64) r = {down(x.hi, n - 64), sg ? b.CreateAShr(x.hi, 63) : zero};
++        else r = {b.CreateOr(b.CreateLShr(x.lo, n), b.CreateShl(x.hi, 64 - n)), down(x.hi, n)};
++        break;
++      }
++      default: return false;
++      }
++    } else {
++      return false;
++    }
++    done[v] = r;
++    return true;
++  }
++};
++
++// --- Sizes between ------------------------------------------------------------------------
++
++class Odd {
++public:
++  explicit Odd(Function &f) : F(f) {}
++  void run() {
++    // Definitions first, in an order that has operands before their uses, but for phis.
++    SmallVector<PHINode *, 8> phis;
++    ReversePostOrderTraversal<Function *> order(&F);
++    for (BasicBlock *bb : order)
++      for (Instruction &i : make_early_inc_range(*bb)) {
++        if (!odd(i.getType())) continue;
++        if (auto *p = dyn_cast<PHINode>(&i)) {
++          auto *q = PHINode::Create(large(p->getType()), p->getNumIncomingValues(), "", p->getIterator());
++          to[p] = q, phis.push_back(p), gone.push_back(p);
++        } else if (Value *r = define(i)) {
++          to[&i] = r, gone.push_back(&i);
++        }
++      }
++    for (PHINode *p : phis)
++      for (unsigned k = 0; k < p->getNumIncomingValues(); k++) {
++        auto *q = cast<PHINode>(to[p]);
++        BasicBlock *from = p->getIncomingBlock(k);
++        int twice = q->getBasicBlockIndex(from); // a block with two edges here needs the same value for both
++        Builder b(from->getTerminator());
++        q->addIncoming(twice >= 0 ? q->getIncomingValue(twice) : get(b, p->getIncomingValue(k)), from);
++      }
++    // Then what takes them and is of another type.
++    SmallVector<Instruction *, 32> users;
++    for (Instruction &i : instructions(F))
++      if (!to.count(&i) && any_of(i.operands(), [&](Use &u) { return odd(u->getType()); })) users.push_back(&i);
++    for (Instruction *i : users) use(*i);
++    for (Instruction *i : gone) i->replaceAllUsesWith(PoisonValue::get(i->getType()));
++    for (Instruction *i : gone) i->eraseFromParent();
++  }
++
++private:
++  Function &F;
++  std::map<Value *, Value *> to; // an odd value, zero-extended
++  SmallVector<Instruction *, 32> gone;
++
++  static bool odd(Type *t) {
++    unsigned n = intBits(t);
++    return n && n < 64 && n != 1 && n != 8 && n != 16 && n != 32;
++  }
++  static Type *large(Type *t) { return t->getWithNewType(Type::getIntNTy(t->getContext(), intBits(t) < 32 ? 32 : 64)); }
++  static Constant *mask(Type *t) { return ConstantInt::get(large(t), APInt::getLowBitsSet(large(t)->getScalarSizeInBits(), intBits(t))); }
++
++  Value *get(Builder &b, Value *v) {
++    if (auto i = to.find(v); i != to.end()) return i->second;
++    if (isa<UndefValue>(v)) return Constant::getNullValue(large(v->getType()));
++    return b.CreateZExt(v, large(v->getType())); // a constant, or what define() does not know
++  }
++  // The same with its sign.
++  Value *withSign(Builder &b, Value *v) {
++    Value *x = get(b, v);
++    unsigned n = x->getType()->getScalarSizeInBits() - intBits(v->getType());
++    return b.CreateAShr(b.CreateShl(x, n), n);
++  }
++
++  Value *define(Instruction &i) {
++    Builder b(&i);
++    Type *t = i.getType(), *w = large(t);
++    auto cut = [&](Value *v) { return b.CreateAnd(v, mask(t)); };
++    switch (i.getOpcode()) {
++    case Instruction::Trunc:
++    case Instruction::ZExt: {
++      Value *x = i.getOperand(0);
++      if (odd(x->getType())) x = get(b, x);
++      x = b.CreateZExtOrTrunc(x, w);
++      return isa<TruncInst>(i) ? cut(x) : x;
++    }
++    case Instruction::SExt: {
++      Value *x = i.getOperand(0);
++      return cut(b.CreateSExtOrTrunc(odd(x->getType()) ? withSign(b, x) : x, w));
++    }
++    case Instruction::And: case Instruction::Or: case Instruction::Xor: case Instruction::LShr: case Instruction::UDiv: case Instruction::URem:
++      return b.CreateBinOp(cast<BinaryOperator>(i).getOpcode(), get(b, i.getOperand(0)), get(b, i.getOperand(1)));
++    case Instruction::Add: case Instruction::Sub: case Instruction::Mul: case Instruction::Shl:
++      return cut(b.CreateBinOp(cast<BinaryOperator>(i).getOpcode(), get(b, i.getOperand(0)), get(b, i.getOperand(1))));
++    case Instruction::AShr:
++      return cut(b.CreateAShr(withSign(b, i.getOperand(0)), get(b, i.getOperand(1))));
++    case Instruction::Select:
++      return b.CreateSelect(i.getOperand(0), get(b, i.getOperand(1)), get(b, i.getOperand(2)));
++    case Instruction::Freeze:
++      return cut(b.CreateFreeze(get(b, i.getOperand(0))));
++    default:
++      return nullptr;
++    }
++  }
++
++  void use(Instruction &i) {
++    Builder b(&i);
++    Value *r = nullptr, *x = i.getNumOperands() ? i.getOperand(0) : nullptr;
++    if (auto *c = dyn_cast<ICmpInst>(&i))
++      r = b.CreateICmp(c->getPredicate(), c->isSigned() ? withSign(b, x) : get(b, x), c->isSigned() ? withSign(b, c->getOperand(1)) : get(b, c->getOperand(1)));
++    else if (isa<ZExtInst, TruncInst>(i)) r = b.CreateZExtOrTrunc(get(b, x), i.getType());
++    else if (isa<SExtInst>(i)) r = b.CreateSExtOrTrunc(withSign(b, x), i.getType());
++    else if (isa<UIToFPInst>(i)) r = b.CreateUIToFP(get(b, x), i.getType());
++    else if (isa<SIToFPInst>(i)) r = b.CreateSIToFP(withSign(b, x), i.getType());
++    if (r) {
++      i.replaceAllUsesWith(r);
++      gone.push_back(&i);
++      return;
++    }
++    for (Use &u : i.operands()) {
++      if (!to.count(u.get())) continue;
++      if (auto *p = dyn_cast<PHINode>(&i)) b.SetInsertPoint(p->getIncomingBlock(u)->getTerminator());
++      u.set(b.CreateTrunc(to[u.get()], u->getType()));
++    }
++  }
++};
++
++} // namespace
++
++void legalizeIntegers(Module &m) {
++  expandCalls(m);
++  Large(m).run();
++  for (Function &f : m)
++    if (!f.isDeclaration()) Odd(f).run();
++}
++
++} // namespace mcl
+diff --git a/src/core/kernellib/softfloat.cl b/src/core/kernellib/softfloat.cl
+index d6ae9fa..5e85ac4 100644
+--- a/src/core/kernellib/softfloat.cl
++++ b/src/core/kernellib/softfloat.cl
+@@ -70,41 +70,67 @@ static inline D round_pack(ulong sign, int exp, ulong sig) {
+ 
+ // --- Arithmetic ----------------------------------------------------------------------------
+ 
++// Each of these first does the ordinary case, normal numbers in and out, in as few and as cheap
++// steps as Apple's GPUs have: they take 32 bits at a time, shift and multiply at a quarter of the
++// speed at which they add and select, and shift by a variable at an eighth, so that multiplying
++// by a power of two is the quickest way to shift 64 bits and more. The rest goes to any_*(),
++// which are plain and slow. Both give the one right answer, to the bit.
++// All of them were compared with a processor's, bit for bit.
++
++#define HI(x) ((uint)((x) >> 32))
++#define LO(x) ((uint)(x))
++#define JOIN(h, l) ((ulong)(h) << 32 | (l))
++#define WIDE(a, b) ((ulong)(a) * (b)) // of uints
++
++// 2^n as a number, n below 32, made so that no compiler knows it for a power of two: it would
++// make the shift out of the multiplication again.
++static inline uint pow2(uint n) { return (uint)as_float((n + 127) << 23); }
++
+ CF D __mcl_dadd(D a, D b) {
+   ulong aa = a & ~SIGN, ba = b & ~SIGN;
+-  if (aa - 1 >= INF - 1 || ba - 1 >= INF - 1) { // zero, infinity or NaN
++  bool swap = ba > aa, minus = (HI(a) ^ HI(b)) >> 31;
++  ulong x = swap ? ba : aa, y = swap ? aa : ba;
++  uint xh = HI(x), yh = HI(y), sign = (swap ? HI(b) : HI(a)) & 0x80000000u;
++  if (xh >= 0x7ff00000u) { // infinity or NaN
+     if (aa > INF) return a | QUIET;
+     if (ba > INF) return b | QUIET;
+     if (aa == INF) return (a ^ b) == SIGN ? QNAN : a;
+-    if (ba == INF) return b;
+-    if (!aa) return ba ? b : a & b; // -0 only for -0 + -0
+-    if (!ba) return a;
+-  }
+-  if (ba > aa) {
+-    D t = a; a = b; b = t;
+-    ulong u = aa; aa = ba; ba = u;
+-  }
+-  int ae = aa >> 52, be = ba >> 52;
+-  ulong as = aa & FRAC, bs = ba & FRAC;
+-  if (!ae) ae = normalize(&as);
+-  if (!be) be = normalize(&bs);
+-  as = (as | ONE) << 3;
+-  bs = shr_sticky((bs | ONE) << 3, (uint)(ae - be));
+-  if ((a ^ b) & SIGN) {
+-    as -= bs;
+-    if (!as) return 0; // exactly: +0
+-    int s = (int)clz(as) - 8;
+-    as <<= s, ae -= s;
+-  } else {
+-    as += bs;
+-    if (as & ONE << 4) as = shr_sticky(as, 1), ae++;
++    return b;
+   }
+-  return round_pack(a & SIGN, ae, as);
++  // Zero and the subnormals have the exponent 1 and no implicit bit.
++  uint xe = xh >> 20, ye = yh >> 20;
++  xh = (xh & 0xfffff) | (xe ? 0x100000u : 0), yh = (yh & 0xfffff) | (ye ? 0x100000u : 0);
++  xe = xe ? xe : 1, ye = ye ? ye : 1;
++  // The larger one's leading bit goes to 62; the smaller, one bit further up, is multiplied by
++  // 2^(31-k) and divided by 2^32, for its shift by k and that one bit, 32 more by moving words.
++  uint n = xe - ye;
++  n = n < 63 ? n : 63;
++  ulong xm = JOIN(xh, LO(x)) << 10, ym = JOIN(yh, LO(y)) << 11;
++  bool far = n >= 32;
++  uint y1 = far ? HI(ym) : LO(ym), y2 = far ? 0 : HI(ym), rest = far ? LO(ym) : 0, p = pow2(~n & 31);
++  ulong w = WIDE(y1, p);
++  ym = WIDE(y2, p) + HI(w);
++  rest |= LO(w); // what is below the 64 bits: only whether it is zero matters
++  ulong r = xm + (minus ? ~ym : ym) + (ulong)(minus & (rest == 0));
++  if (!r) return a & b & SIGN; // -0 only for -0 + -0
++  // The leading bit goes to 63, or for a subnormal result the exponent to 1.
++  uint r1 = HI(r), r0 = LO(r), c = clz(r1 ? r1 : r0) + (r1 ? 0 : 32);
++  c = c < xe ? c : xe;
++  far = c >= 32;
++  r1 = far ? r0 : r1, r0 = far ? 0 : r0, p = pow2(c & 31);
++  r = WIDE(r0, p);
++  r1 = r1 * p + HI(r), r0 = LO(r);
++  // Rounded; the implicit bit, or a carry, adds one to the exponent.
++  ulong m = JOIN(r1, r0) >> 11;
++  m += (ulong)((r0 & 0x7ff) > 0x400 - (uint)((rest | (LO(m) & 1)) != 0));
++  uint h = HI(m) + ((xe - c) << 20);
++  if (h >= 0x7ff00000u) return JOIN(sign | 0x7ff00000u, 0);
++  return JOIN(sign | h, LO(m));
+ }
+ 
+ CF D __mcl_dsub(D a, D b) { return __mcl_dadd(a, b ^ SIGN); }
+ 
+-CF D __mcl_dmul(D a, D b) {
++static D any_mul(D a, D b) {
+   ulong aa = a & ~SIGN, ba = b & ~SIGN, sign = (a ^ b) & SIGN;
+   if (aa > INF) return a | QUIET;
+   if (ba > INF) return b | QUIET;
+@@ -133,7 +159,7 @@ CF D __mcl_dmul(D a, D b) {
+   return hi;
+ }
+ 
+-CF D __mcl_ddiv(D a, D b) {
++static D any_div(D a, D b) {
+   ulong aa = a & ~SIGN, ba = b & ~SIGN, sign = (a ^ b) & SIGN;
+   if (aa > INF) return a | QUIET;
+   if (ba > INF) return b | QUIET;
+@@ -158,7 +184,7 @@ CF D __mcl_ddiv(D a, D b) {
+   return round_pack(sign, e, q | (ulong)(as != 0));
+ }
+ 
+-CF D __mcl_dsqrt(D a) {
++static D any_sqrt(D a) {
+   ulong aa = a & ~SIGN;
+   if (aa > INF) return a | QUIET;
+   if (!aa) return a; // keeps the sign of zero
+@@ -185,7 +211,7 @@ CF D __mcl_dsqrt(D a) {
+ }
+ 
+ // a * b + c, rounded once.
+-CF D __mcl_dfma(D a, D b, D c) {
++static D any_fma(D a, D b, D c) {
+   ulong aa = a & ~SIGN, ba = b & ~SIGN, ca = c & ~SIGN, ps = (a ^ b) & SIGN, cs = c & SIGN;
+   if (aa > INF) return a | QUIET;
+   if (ba > INF) return b | QUIET;
+@@ -259,6 +285,170 @@ CF D __mcl_drem(D x, D y) {
+   return ye > 0 ? s | (ulong)ye << 52 | (xm & FRAC) : s | xm >> (1 - ye);
+ }
+ 
++// The exponent field of a normal number less one is below this; zero's, the subnormals',
++// infinity's and NaN's are not.
++#define NORMAL 0x7feu
++#define EXP(h) ((h) >> 20 & 0x7ff)
++#define SIG(h, l) JOIN(((h) & 0xfffff) | 0x100000, l)
++
++// x * y in four words
++static inline void product(ulong x, ulong y, ulong *hi, ulong *lo) {
++  ulong w0 = WIDE(LO(x), LO(y)), w1 = WIDE(HI(x), LO(y)) + HI(w0), w2 = WIDE(LO(x), HI(y)) + LO(w1);
++  *hi = WIDE(HI(x), HI(y)) + HI(w1) + HI(w2), *lo = JOIN(LO(w2), LO(w0));
++}
++
++CF D __mcl_dmul(D a, D b) {
++  uint ah = HI(a), bh = HI(b), ae = EXP(ah), be = EXP(bh);
++  uint e = ae + be - 1024; // the result's, less one, and one more if the product carries
++  if ((ae - 1 >= NORMAL) | (be - 1 >= NORMAL) | (e >= NORMAL - 1)) return any_mul(a, b);
++  ulong hi, lo;
++  product(SIG(ah, LO(a)), SIG(bh, LO(b)) << 11, &hi, &lo); // the leading bit at 115 or 116
++  bool carry = HI(hi) & 0x100000;
++  e += carry;
++  hi += carry ? 0 : hi + (HI(lo) >> 31), lo += carry ? 0 : lo;
++  // Up when above a half, or a half and odd. The implicit bit adds one to the exponent.
++  ulong r = JOIN(HI(hi) + (e << 20), LO(hi)) + (ulong)(HI(lo) > 0x80000000u - (uint)((LO(lo) | (LO(hi) & 1)) != 0));
++  return JOIN(HI(r) | ((ah ^ bh) & 0x80000000u), LO(r));
++}
++
++// sig / 2^55 as round_pack takes it, for an exponent in range.
++static inline D round_normal(uint sign, uint exp, ulong sig) {
++  ulong m = (sig + 3 + (LO(sig) >> 3 & 1)) >> 3; // carries when above a half, or a half and odd
++  return JOIN(sign | (HI(m) + ((exp - 1) << 20)), LO(m));
++}
++
++// x * d, the low 64 bits
++static inline ulong times(ulong x, int d) {
++  uint u = (uint)d;
++  ulong r = WIDE(LO(x), u);
++  return JOIN(HI(r) + HI(x) * u - (d < 0 ? LO(x) : 0), LO(r));
++}
++
++// Long division with digits of 18 bits, each estimated in single precision from what is left.
++// Nothing here needs those estimates to be good, only the reciprocal to be right to 18 bits, which
++// is checked: then no digit is off by more than 6, and what is left, below 2^56, cannot
++// wrap around. So q is the quotient if and only if that ends in [0, y). If either
++// ever fails, any_div() does it bit by bit.
++CF D __mcl_ddiv(D a, D b) {
++  uint ah = HI(a), bh = HI(b), ae = EXP(ah), be = EXP(bh), sign = (ah ^ bh) & 0x80000000u;
++  if ((ae - 1 >= NORMAL) | (be - 1 >= NORMAL)) return any_div(a, b);
++  ulong x = SIG(ah, LO(a)), y = SIG(bh, LO(b));
++  float top = (float)(uint)(y >> 21), inv = native_recip(top);
++  bool good = fabs(inv * top - 1.0f) < 0x1p-18f;
++  inv *= 0x1p22f;
++  int d = (int)rint((float)(int)(x >> 25) * inv * 2.0f);
++  long r = (x << 19) - times(y, d);
++  ulong q = (ulong)(uint)d << 18;
++  d = (int)rint((float)(int)(r >> 25) * inv);
++  r = (r << 18) - times(y, d);
++  q = (q + (ulong)(long)d) << 18;
++  d = (int)rint((float)(int)(r >> 25) * inv);
++  r = (r << 18) - times(y, d);
++  q += (ulong)(long)d;
++  bool under = r < 0;
++  r += under ? y : 0, q -= (ulong)under;
++  uint e = ae - be + 1023;
++  if (!(good & ((ulong)r < y) & (e - 2 < NORMAL - 1))) return any_div(a, b);
++  bool low = !(HI(q) & 0x800000u);
++  q += low ? q : 0, e -= low;
++  return round_normal(sign, e, q | (ulong)(r != 0));
++}
++
++// The same for the square root: s is it if and only if 0 <= x - s * s <= 2 * s. With an estimate
++// right to 18 bits, no digit is off by more than 9, and what is left stays below 2^61.
++CF D __mcl_dsqrt(D a) {
++  uint ah = HI(a);
++  if (ah - 0x100000u >= NORMAL << 20) return any_sqrt(a); // negative ones too
++  uint e = ah >> 20;
++  ulong x = SIG(ah, LO(a));
++  x += e & 1 ? 0 : x;
++  // The root of x * 2^58: 20 bits of it, then twice 18 more.
++  float top = (float)(uint)(x >> 22), inv = native_rsqrt(top), root = top * inv;
++  bool good = fabs(root * inv - 1.0f) < 0x1p-17f;
++  uint s0 = (uint)rint(root * 16.0f);
++  inv *= 64.0f;
++  long r = x - (WIDE(s0, s0) << 14);
++  int d = (int)rint((float)(int)(r >> 7) * inv);
++  r = (r << 22) - times(((ulong)s0 << 19) + (ulong)(long)d, d);
++  ulong s = ((ulong)s0 << 18) + (ulong)(long)d;
++  d = (int)rint((float)(int)(r >> 12) * inv * 2.0f);
++  r = (r << 36) - times((s << 19) + (ulong)(long)d, d);
++  s = (s << 18) + (ulong)(long)d;
++  bool under = r < 0;
++  s -= (ulong)under;
++  ulong twice = s << 1;
++  r += under ? twice + 1 : 0;
++  if (!(good & ((ulong)r <= twice))) return any_sqrt(a);
++  return round_normal(0, (e + 1023) >> 1, s | (ulong)(r != 0));
++}
++
++// a * b + c, rounded once. The sum is in 128 bits, the leading bit of the one with the larger
++// exponent at 116 (or 115, of a product), with room above it.
++CF D __mcl_dfma(D a, D b, D c) {
++  uint ah = HI(a), bh = HI(b), ch = HI(c), ae = EXP(ah), be = EXP(bh), ce = EXP(ch);
++  if ((ae - 1 >= NORMAL) | (be - 1 >= NORMAL) | (ce > NORMAL)) return any_fma(a, b, c);
++  ulong ph, pl;
++  product(SIG(ah, LO(a)), SIG(bh, LO(b)) << 11, &ph, &pl);
++  int pe = (int)(ae + be) - 1022;
++  ulong cm = JOIN((ch & 0xfffff) | (ce ? 0x100000 : 0), LO(c));
++  ce = ce ? ce : 1; // zero and the subnormals, as in __mcl_dadd
++  int n = pe - (int)ce;
++  bool product_first = n >= 0;
++  int e = product_first ? pe : (int)ce;
++  ulong xh = product_first ? ph : cm, xl = product_first ? pl : 0;
++  uint y3 = product_first ? HI(cm) : HI(ph), y2 = product_first ? LO(cm) : LO(ph);
++  uint y1 = product_first ? 0 : HI(pl), y0 = product_first ? 0 : LO(pl);
++  // Down by n: whole words, one too many, and then up by less than a word.
++  n = product_first ? n : -n;
++  n = n < 127 ? n : 127;
++  uint words = (uint)(n + 31) >> 5, p = pow2(-n & 31), rest = 0, last = 0;
++  bool t = words & 4;
++  rest = t ? y2 | y1 | y0 : 0, last = t ? y3 : 0;
++  y3 = t ? 0 : y3, y2 = t ? 0 : y2, y1 = t ? 0 : y1, y0 = t ? 0 : y0;
++  t = words & 2;
++  rest |= t ? y0 : 0, last = t ? y1 : last;
++  y0 = t ? y2 : y0, y1 = t ? y3 : y1, y2 = t ? 0 : y2, y3 = t ? 0 : y3;
++  t = words & 1;
++  rest |= t ? last : 0, last = t ? y0 : last;
++  y0 = t ? y1 : y0, y1 = t ? y2 : y1, y2 = t ? y3 : y2, y3 = t ? 0 : y3;
++  ulong w = WIDE(last, p);
++  rest |= LO(w);
++  w = WIDE(y0, p) + HI(w), y0 = LO(w);
++  w = WIDE(y1, p) + HI(w);
++  ulong yl = JOIN(LO(w), y0), yh = WIDE(y2, p) + HI(w);
++  yh = JOIN(HI(yh) + y3 * p, LO(yh));
++  // Plus or minus that.
++  uint sign = (ah ^ bh) & 0x80000000u;
++  bool minus = (sign ^ ch) >> 31;
++  sign = product_first ? sign : ch & 0x80000000u;
++  yl = minus ? ~yl : yl, yh = minus ? ~yh : yh;
++  ulong rl = xl + yl, rh = xh + yh + (ulong)(rl < xl), one = minus & (rest == 0);
++  rl += one, rh += (ulong)(rl < one);
++  if (HI(rh) >> 31) { // which only happens where nothing was shifted out
++    rl = -rl, rh = ~rh + (ulong)(rl == 0);
++    sign ^= 0x80000000u;
++  }
++  if (!(rh | rl)) return any_fma(a, b, c); // for the sign of zero
++  // The leading bit goes to 127.
++  uint r3 = HI(rh), r2 = LO(rh), r1 = HI(rl), r0 = LO(rl);
++  uint s = 0;
++  t = !(r3 | r2);
++  r3 = t ? r1 : r3, r2 = t ? r0 : r2, r1 = t ? 0 : r1, r0 = t ? 0 : r0, s = t ? 64 : 0;
++  t = !r3;
++  r3 = t ? r2 : r3, r2 = t ? r1 : r2, r1 = t ? r0 : r1, r0 = t ? 0 : r0, s = t ? s + 32 : s;
++  uint k = clz(r3);
++  p = pow2(k);
++  rest |= r0;
++  w = WIDE(r1, p), rest |= LO(w);
++  w = WIDE(r2, p) + HI(w);
++  r3 = r3 * p + HI(w), r2 = LO(w);
++  e += 10 - (int)(s + k);
++  if ((uint)e >= NORMAL) return any_fma(a, b, c);
++  ulong m = JOIN(r3, r2) >> 11;
++  m = JOIN(HI(m) + ((uint)e << 20), LO(m)) + (ulong)((r2 & 0x7ff) > 0x400 - (uint)((rest | (LO(m) & 1)) != 0));
++  return JOIN(HI(m) | sign, LO(m));
++}
++
+ // --- Comparison ----------------------------------------------------------------------------
+ 
+ // 0: equal, 1: greater, 2: less, 3: unordered. LLVM's fcmp predicates are masks of those.
+@@ -304,7 +494,7 @@ CF int __mcl_dclass(D x) {
+ 
+ // --- Conversions ---------------------------------------------------------------------------
+ 
+-CF D __mcl_f2d(uint f) {
++static D any_f2d(uint f) {
+   ulong sign = (ulong)(f & 0x80000000u) << 32;
+   int e = f >> 23 & 0xff;
+   ulong m = f & 0x7fffff;
+@@ -317,7 +507,13 @@ CF D __mcl_f2d(uint f) {
+   return sign | (ulong)(e - 127 + 1023) << 52 | m << 29;
+ }
+ 
+-CF uint __mcl_d2f(D d) {
++CF D __mcl_f2d(uint f) {
++  uint a = f & 0x7fffffffu;
++  if (a - 0x800000u >= 0x7f000000u) return any_f2d(f); // zero and all that is not normal
++  return JOIN((f & 0x80000000u) | ((a >> 3) + ((1023 - 127) << 20)), f << 29);
++}
++
++static uint any_d2f(D d) {
+   uint sign = (uint)(d >> 32) & 0x80000000u;
+   ulong a = d & ~SIGN;
+   if (a > INF) return sign | 0x7fc00000u | (uint)((a & FRAC) >> 29);
+@@ -335,6 +531,14 @@ CF uint __mcl_d2f(D d) {
+   return r;
+ }
+ 
++CF uint __mcl_d2f(D d) {
++  uint h = HI(d), l = LO(d), a = h & 0x7fffffffu;
++  if (a - 0x38100000u >= 0x47f00000u - 0x38100000u) return any_d2f(d); // of the floats' normal exponents
++  uint r = (a << 3 | l >> 29) - ((1023 - 127) << 23), rest = l & 0x1fffffffu;
++  r += rest > 0x10000000u - (r & 1); // into the exponent if it carries, and on to infinity
++  return (h & 0x80000000u) | r;
++}
++
+ CF ushort __mcl_d2h(D d) {
+   ushort sign = (ushort)(d >> 48) & 0x8000;
+   ulong a = d & ~SIGN;
+diff --git a/src/core/runtime/context.mm b/src/core/runtime/context.mm
+index 682a62e..f738280 100644
+--- a/src/core/runtime/context.mm
++++ b/src/core/runtime/context.mm
+@@ -39,7 +39,7 @@ Residency _cl_context::residency() {
+   std::lock_guard l(residency_lock);
+   auto make = [&](auto &&fill) {
+     NSError *e = nil;
+-    id<MTLResidencySet> s = [mtl() newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
++    id<MTLResidencySet> s = [(id)mtl() newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+     if (!s) logf("no residency set: %s", e.description.UTF8String);
+     fill(s);
+     [s commit];
+diff --git a/src/core/runtime/device.mm b/src/core/runtime/device.mm
+index 6d329a2..0a6e04e 100644
+--- a/src/core/runtime/device.mm
++++ b/src/core/runtime/device.mm
+@@ -6,6 +6,8 @@
+ #import <IOKit/IOKitLib.h>
+ #endif
+ #include <array>
++#include <mutex>
++#include <set>
+ 
+ namespace mcl {
+ 
+@@ -49,14 +51,20 @@ static std::string shown(const std::string &all) {
+ }
+ 
+ // OpenGL sharing is there when the program uses WineMetalGL.
++// The setting can change between two contexts of one process, and the strings are asked for by pointer: each is kept.
++static const char *keep(const std::string &s) {
++  static std::mutex lock;
++  static std::set<std::string> all;
++  std::lock_guard l(lock);
++  return all.insert(s).first->c_str();
++}
+ static const char *deviceExtensions() {
+-  static const std::string have = std::string(kDeviceExtensions) + externalExtensions(), usual = shown(have),
+-                           all = shown(have + " cl_khr_gl_sharing");
+-  return (offersGlSharing() ? all : usual).c_str();
++  static const std::string have = std::string(kDeviceExtensions) + externalExtensions();
++  return keep(shown(offersGlSharing() ? have + " cl_khr_gl_sharing" : have));
+ }
+ static const char *platformExtensions() {
+-  static const std::string all = shown(std::string(kPlatformExtensions) + externalExtensions());
+-  return all.c_str();
++  static const std::string have = std::string(kPlatformExtensions) + externalExtensions();
++  return keep(shown(have));
+ }
+ 
+ static std::vector<cl_name_version> extensionList(const char *s) {
+@@ -108,7 +116,7 @@ cl_platform_id platform() {
+         d->name = m.name.UTF8String;
+         d->default_device = m.registryID == first.registryID;
+         d->max_alloc = m.maxBufferLength;
+-        d->global_mem = m.recommendedMaxWorkingSetSize;
++        d->global_mem = [[(NSObject *)m valueForKey:@"recommendedMaxWorkingSetSize"] unsignedLongLongValue]; // older iPhoneOS SDKs hide the property
+         if (g_client.alloc) { // all of it must fit in the program's address space
+           d->max_alloc = std::min<cl_ulong>(d->max_alloc, 512 << 20);
+           d->global_mem = std::min<cl_ulong>(d->global_mem, 2048ull << 20);
+@@ -205,6 +213,8 @@ API cl_int CL_API_CALL clGetPlatformInfo(cl_platform_id p, cl_platform_info q, s
+ 
+ API cl_int CL_API_CALL clGetDeviceIDs(cl_platform_id p, cl_device_type type, cl_uint n, cl_device_id *out, cl_uint *count) {
+   if (p && !valid(p)) return CL_INVALID_PLATFORM;
++  // On Windows CL_DEVICE_TYPE_ALL is an int, so programs built there can pass it with the upper 32 bits set too.
++  if (type == ~cl_device_type(0)) type = CL_DEVICE_TYPE_ALL;
+   const cl_device_type known = CL_DEVICE_TYPE_DEFAULT | CL_DEVICE_TYPE_CPU | CL_DEVICE_TYPE_GPU | CL_DEVICE_TYPE_ACCELERATOR | CL_DEVICE_TYPE_CUSTOM;
+   if (type != CL_DEVICE_TYPE_ALL && (!type || type & ~known)) return CL_INVALID_DEVICE_TYPE;
+   if ((!n && out) || (!out && !count)) return CL_INVALID_VALUE;
+diff --git a/src/core/runtime/limit.mm b/src/core/runtime/limit.mm
+new file mode 100644
+index 0000000..5204adf
+--- /dev/null
++++ b/src/core/runtime/limit.mm
+@@ -0,0 +1,136 @@
++// How much of the time the GPU works. An app that runs a program for hours on a phone can turn it down when
++// the phone gets hot, and has to stop it before the app leaves the screen: iOS lets no app in the background
++// use the GPU, and a batch sent there fails. Batches that the program commits meanwhile are kept, in order,
++// and what waits for one waits longer; the program notices nothing else.
++#include "objects.h"
++#include <algorithm>
++#include <chrono>
++#include <thread>
++
++namespace mcl {
++namespace {
++
++using namespace std::chrono_literals;
++constexpr std::chrono::nanoseconds kCycle = 500ms;
++
++// All with g_lock held.
++std::deque<std::shared_ptr<Batch>> g_kept;
++bool g_keeping = false;
++int g_sent = 0;       // batches that the GPU has and hasn't finished
++int g_percent = 100;
++uint64_t g_setting = 0; // counts the changes of g_percent
++std::condition_variable g_set;
++int g_refused = 0;
++double g_worked = 0, g_worked_until = 0; // seconds, of all queues together
++double g_done = 0;                       // commands
++double g_steps = 0;                      // of a simulation in OpenMM
++
++void send(const std::shared_ptr<Batch> &b) {
++  b->sent = true;
++  g_sent++;
++  [b->cb commit];
++}
++
++void keep(bool on) {
++  g_keeping = on;
++  if (on || g_kept.empty()) return;
++  for (auto &b : g_kept) send(b);
++  g_kept.clear();
++  g_changed.notify_all();
++}
++
++bool idle(std::unique_lock<std::mutex> &l) {
++  return g_changed.wait_for(l, 2s, [] { return g_sent == 0; });
++}
++
++// Between none and all: works for a part of every cycle and rests for the other, counted from when the GPU is done.
++void cycles() {
++  std::unique_lock l(g_lock);
++  for (;;) {
++    g_set.wait(l, [] { return g_percent > 0 && g_percent < 100; });
++    const uint64_t setting = g_setting;
++    const auto changed = [&] { return g_setting != setting; };
++    const auto work = kCycle * g_percent / 100;
++    while (!changed()) {
++      keep(false);
++      if (g_set.wait_for(l, work, changed)) break;
++      keep(true);
++      idle(l);
++      if (g_set.wait_for(l, kCycle - work, changed)) break;
++    }
++  }
++}
++
++} // namespace
++
++void sendBatch(const std::shared_ptr<Batch> &b) {
++  if (g_keeping) g_kept.push_back(b);
++  else send(b);
++}
++
++void batchDone() {
++  if (--g_sent == 0) g_changed.notify_all();
++}
++
++void batchWorked(double start, double end, size_t commands, size_t steps) {
++  g_done += commands;
++  g_steps += steps;
++  if (end <= g_worked_until) return;
++  g_worked += end - std::max(start, g_worked_until);
++  g_worked_until = end;
++}
++
++// Every batch would fail as long as the app is in the background, so none is sent until the app sets a limit again.
++void batchRefused() {
++  g_refused++;
++  g_percent = 0;
++  g_setting++;
++  keep(true);
++  g_set.notify_all();
++}
++
++void waitSent(const std::shared_ptr<Batch> &b) {
++  std::unique_lock l(g_lock);
++  g_changed.wait(l, [&] { return b->sent; });
++}
++
++} // namespace mcl
++
++// For the app around it: 100 lets the GPU work all of the time, 0 stops it. Returns when the GPU has finished what it
++// had, with 0; or 1 if it still works after two seconds.
++API int mcl_set_limit(int percent) {
++  using namespace mcl;
++  static std::once_flag once;
++  std::unique_lock l(g_lock);
++  g_percent = std::clamp(percent, 0, 100);
++  g_setting++;
++  if (g_percent == 0 || g_percent == 100) keep(g_percent == 0);
++  else std::call_once(once, [] { std::thread(cycles).detach(); });
++  g_set.notify_all();
++  return g_percent == 0 && !idle(l);
++}
++
++// How many batches iOS has refused, because the app was in the background. MetalCL has then stopped, as with a limit of
++// 0, and the program has lost its context.
++API int mcl_refused(void) {
++  std::lock_guard l(mcl::g_lock);
++  return mcl::g_refused;
++}
++
++// The seconds that the GPU has worked for this program so far.
++API double mcl_worked(void) {
++  std::lock_guard l(mcl::g_lock);
++  return mcl::g_worked;
++}
++
++// The commands that the GPU has done so far. A program that does the same again and again shows its speed with them.
++API double mcl_commands(void) {
++  std::lock_guard l(mcl::g_lock);
++  return mcl::g_done;
++}
++
++// The steps that the GPU has done so far, if the program is a simulation with one of OpenMM's integrators.
++API double mcl_steps(void) {
++  std::lock_guard l(mcl::g_lock);
++  return mcl::g_steps;
++}
+diff --git a/src/core/runtime/objects.h b/src/core/runtime/objects.h
+index 420bbe5..5fc3608 100644
+--- a/src/core/runtime/objects.h
++++ b/src/core/runtime/objects.h
+@@ -125,8 +125,8 @@ struct IdHash {
+ struct Residency {
+   id<MTLResidencySet> settled, recent;
+   void attach(id<MTLCommandBuffer> cb) const {
+-    if (settled) [cb useResidencySet:settled];
+-    if (recent) [cb useResidencySet:recent];
++    if (settled) [(id)cb useResidencySet:settled];
++    if (recent) [(id)cb useResidencySet:recent];
+   }
+ };
+ 
+@@ -198,6 +198,9 @@ struct _cl_context : mcl::Object<mcl::Magic::Context> {
+   id<MTLBuffer> device_events;
+   bool crosses = false;        // a command has waited for another queue's; under g_lock
+   cl_event enqueuer = nullptr; // the kernel that may be enqueuing now, not a reference; under g_lock
++  // Why a batch failed. What memory holds is then not what the program computed, and most programs look
++  // only at the result of a wait, so from there on everything fails, clFinish() too. Set under g_lock.
++  std::atomic<cl_int> lost{CL_SUCCESS};
+ 
+   ~_cl_context();
+   id<MTLDevice> mtl() const { return devices[0]->mtl; }
+@@ -396,6 +399,7 @@ struct _cl_event : mcl::Object<mcl::Magic::Event> {
+   cl_command_type type = 0;
+   std::atomic<cl_int> status{CL_QUEUED};
+   uint64_t t_queued = 0, t_submit = 0, t_start = 0, t_end = 0;
++  bool step = false; // a kernel that OpenMM runs once in every step
+   struct Callback { cl_int state; void(CL_CALLBACK *fn)(cl_event, cl_int, void *); void *data; };
+   std::vector<Callback> callbacks;
+ 
+@@ -413,6 +417,7 @@ struct _cl_event : mcl::Object<mcl::Magic::Event> {
+   bool enqueues = false;                      // may enqueue kernels: one at a time in a context
+   bool deferred = false;                      // finish() started work that completes the command
+   bool encoded = false;
++  const char *name = nullptr;                 // a kernel's, while `keep` holds its program
+   cl_int failed = CL_SUCCESS;                 // encode() could only do a part
+   std::shared_ptr<mcl::Batch> batch;
+   std::vector<mcl::Ref<_cl_mem>> mems;
+@@ -432,6 +437,7 @@ struct Batch {
+   Ref<_cl_event> part; // the command whose rest is in a later batch: commitPart()
+   uint64_t value = 0; // of the queue's timeline, when done
+   bool committed = false, completed = false;
++  bool sent = false; // to the GPU: sendBatch()
+   bool signals = false; // the timeline, from the GPU
+   size_t released = 0; // see _cl_context::released
+ };
+@@ -496,6 +502,19 @@ void flush(cl_command_queue q);
+ cl_int wait(const Event &e);
+ void finishQueue(cl_command_queue q);
+ void complete(cl_event e, cl_int status); // user events
++
++// limit.mm: how much of the time the GPU works
++void sendBatch(const std::shared_ptr<Batch> &b); // with g_lock
++void batchDone();                                // with g_lock, once for each that was sent
++void batchWorked(double start, double end, size_t commands, size_t steps); // with g_lock, in seconds
++void batchRefused();                             // with g_lock: the app is in the background
++void waitSent(const std::shared_ptr<Batch> &b);
++
++// times.mm: where the GPU's time goes
++extern std::atomic<bool> g_each;
++void timeCommand(uint64_t now); // with g_lock
++void timeBatch(const std::vector<Event> &commands, uint64_t start, uint64_t end); // with g_lock
++void timeWait(uint64_t from, uint64_t to);
+ bool idle(cl_command_queue q);
+ 
+ // program.mm
+diff --git a/src/core/runtime/program.mm b/src/core/runtime/program.mm
+index be68b8f..f9e5a01 100644
+--- a/src/core/runtime/program.mm
++++ b/src/core/runtime/program.mm
+@@ -162,7 +162,8 @@ static cl_int buildNow(cl_program p) {
+   // A program that includes files depends on more than its own text.
+   bool cacheable = p->source.find("#include") == std::string::npos;
+   // The options the compiler is given: under Wine they say it is a Windows program, which changes the build.
+-  std::string key = hashKey({compiler()->version(), p->source, p->il, p->bitcode, p->host_options, spec, p->context->devices[0]->denormals ? "d" : ""});
++  std::string key = hashKey({compiler()->version(), p->source, p->il, p->bitcode, p->host_options, spec, p->context->devices[0]->denormals ? "d" : "",
++                             getenv("METALCL_HIDE_EXTENSIONS") ?: ""}); // which the front end leaves out
+   if (!cacheable || !cacheLoad(key, r)) {
+     onBigStack([&] {
+       std::string bc = p->bitcode, log;
+@@ -715,6 +716,9 @@ API cl_int CL_API_CALL clGetKernelSuggestedLocalWorkSize(cl_command_queue q, cl_
+   return CL_SUCCESS;
+ }
+ 
++// Each of OpenMM's integrators has a kernel with such a name (integrateLangevinMiddlePart1), and starts a step with it.
++static bool startsStep(const std::string &kernel) { return kernel.starts_with("integrate") && kernel.ends_with("Part1"); }
++
+ cl_int mcl::enqueueKernel(cl_command_queue q, cl_kernel k, cl_uint dims, const size_t *off, const size_t *global, const size_t *local, cl_uint n, const cl_event *list,
+                           cl_event *ev, cl_command_type type) {
+   if (!hostQueue(q)) return CL_INVALID_COMMAND_QUEUE;
+@@ -726,6 +730,7 @@ cl_int mcl::enqueueKernel(cl_command_queue q, cl_kernel k, cl_uint dims, const s
+   if (cl_int e = checkWaitList(q->context.get(), n, list)) return e;
+   const KernelInfo &info = *k->info;
+   Event e = newCommand(q, type);
++  e->step = startsStep(info.name);
+   std::vector<uint8_t> root(std::max<size_t>(info.root_size, sizeof(Root)));
+   size_t tg;
+   {
+@@ -768,6 +773,7 @@ cl_int mcl::enqueueKernel(cl_command_queue q, cl_kernel k, cl_uint dims, const s
+   id<MTLComputePipelineState> pso = k->pipeline;
+   auto *c = q->context.get();
+   e->keep.push_back(exe);
++  e->name = info.name.c_str();
+   bool prints = info.uses_printf, uniform = g[0] % gs[0] == 0 && g[1] % gs[1] == 0 && g[2] % gs[2] == 0;
+   bool enqueues = info.uses_enqueue;
+   if (enqueues) {
+diff --git a/src/core/runtime/queue.mm b/src/core/runtime/queue.mm
+index b638c89..e4dae0f 100644
+--- a/src/core/runtime/queue.mm
++++ b/src/core/runtime/queue.mm
+@@ -8,6 +8,7 @@
+ // finish - a user event, or a pending read into the memory it writes from - stays on the
+ // host until then.
+ #include "objects.h"
++#include <algorithm>
+ #include <cstdarg>
+ #include <cstdlib>
+ #include <time.h>
+@@ -25,19 +26,28 @@ constexpr size_t kReleased = 64 << 20; // memory released by the program that is
+ static thread_local bool t_in_handler = false;
+ static thread_local Event *t_record = nullptr;
+ 
+-bool logging() {
+-  static bool on = getenv("METALCL_LOG") != nullptr;
+-  return on;
+-}
++// METALCL_LOG=1 writes to standard error, METALCL_LOG=/a/file to that file.
++static FILE *logFile() {
++  static FILE *f = [] {
++    const char *e = getenv("METALCL_LOG");
++    if (!e || *e != '/') return e ? stderr : nullptr;
++    FILE *to = fopen(e, "a");
++    if (to) setvbuf(to, nullptr, _IOLBF, 0);
++    return to;
++  }();
++  return f;
++}
++bool logging() { return logFile() != nullptr; }
+ void logf(const char *fmt, ...) {
+-  if (!logging()) return;
++  FILE *f = logFile();
++  if (!f) return;
+   va_list ap;
+   va_start(ap, fmt);
+-  flockfile(stderr);
+-  fputs("MetalCL: ", stderr);
+-  vfprintf(stderr, fmt, ap);
+-  fputc('\n', stderr);
+-  funlockfile(stderr);
++  flockfile(f);
++  fputs("MetalCL: ", f);
++  vfprintf(f, fmt, ap);
++  fputc('\n', f);
++  funlockfile(f);
+   va_end(ap);
+ }
+ uint64_t now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+@@ -127,6 +137,7 @@ static void commit(cl_command_queue q) {
+     Calls calls;
+     {
+       std::lock_guard l(g_lock);
++      batchDone();
+       finishBatches(keep.get(), calls);
+     }
+     for (auto &c : calls) c();
+@@ -138,7 +149,7 @@ static void commit(cl_command_queue q) {
+     if (!c->t_submit) c->t_submit = t;
+     setStatus(c.get(), CL_SUBMITTED, calls);
+   }
+-  [b->cb commit];
++  sendBatch(b);
+   if (!calls.empty())
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ for (auto &c : calls) c(); });
+ }
+@@ -194,6 +205,7 @@ static bool pump(cl_command_queue q, Calls &calls) {
+     q->waiting.erase(q->waiting.begin() + i);
+     progress = true;
+     e->encoded = true;
++    if (q->context->lost) error = q->context->lost;
+     if (error) {
+       e->t_submit = e->t_start = e->t_end = now();
+       setStatus(e.get(), error, calls);
+@@ -224,7 +236,7 @@ static bool pump(cl_command_queue q, Calls &calls) {
+       continue;
+     }
+     if (e->hold) q->holding = e, commit(q);
+-    else if (e->publish || q->profiling() || ++q->encoded >= kBatchCommands || q->context->released >= kReleased) commit(q);
++    else if (e->publish || q->profiling() || ++q->encoded >= kBatchCommands || q->context->released >= kReleased || g_each) commit(q);
+   }
+   if (q->waiting.empty()) g_blocked.erase(q);
+   else g_blocked.insert(q);
+@@ -257,8 +269,14 @@ static void finishBatches(cl_command_queue q, Calls &calls) {
+         Ref<_cl_context> c(q->context);
+         calls.push_back([=] { c->notify(msg.c_str(), nullptr, 0, c->notify_data); });
+       }
++      if (!q->context->lost) q->context->lost = status;
++      if (f->cb.error.code == MTLCommandBufferErrorNotPermitted) batchRefused();
++    } else if (cl_int lost = q->context->lost) {
++      status = lost;
+     }
++    batchWorked(f->cb.GPUStartTime, f->cb.GPUEndTime, f->commands.size(), std::ranges::count_if(f->commands, [](auto &e) { return e->step; }));
+     uint64_t start = f->cb.GPUStartTime * 1e9, end = f->cb.GPUEndTime * 1e9;
++    timeBatch(f->commands, start, end);
+     if (auto &p = f->part) {
+       if (!p->t_start) p->t_start = std::max(start ? start : now(), p->t_submit);
+       if (status < 0) p->failed = status;
+@@ -283,7 +301,10 @@ static void finishBatches(cl_command_queue q, Calls &calls) {
+ 
+ // The same, after waiting for one batch. Called without the lock.
+ static void waitBatch(cl_command_queue q, const std::shared_ptr<Batch> &b) {
++  const uint64_t from = now();
++  waitSent(b);
+   [b->cb waitUntilCompleted];
++  timeWait(from, now());
+   Calls calls;
+   {
+     std::unique_lock l(g_lock);
+@@ -345,6 +366,7 @@ Recording::~Recording() { t_record = nullptr; }
+ cl_int submit(const Event &e, cl_uint n, const cl_event *list, cl_event *out, Block block) {
+   if (t_record) return *t_record = e, CL_SUCCESS;
+   cl_command_queue q = e->queue.get();
++  if (cl_int lost = q->context->lost) return lost;
+   Calls calls;
+   for (;;) { // bound what is in flight, without the lock: completion needs it
+     std::shared_ptr<Batch> oldest;
+@@ -358,6 +380,7 @@ cl_int submit(const Event &e, cl_uint n, const cl_event *list, cl_event *out, Bl
+   {
+     std::lock_guard l(g_lock);
+     e->t_queued = now();
++    timeCommand(e->t_queued);
+     for (cl_uint i = 0; i < n; i++)
+       (list[i]->type == CL_COMMAND_USER ? e->host_deps : e->deps).push_back(Event(list[i]));
+     if (!q->inOrder()) {
+@@ -561,12 +584,12 @@ API cl_int CL_API_CALL clSetDefaultDeviceCommandQueue(cl_context c, cl_device_id
+ API cl_int CL_API_CALL clFlush(cl_command_queue q) {
+   if (!hostQueue(q)) return CL_INVALID_COMMAND_QUEUE;
+   @autoreleasepool { flush(q); }
+-  return CL_SUCCESS;
++  return q->context->lost;
+ }
+ API cl_int CL_API_CALL clFinish(cl_command_queue q) {
+   if (!hostQueue(q)) return CL_INVALID_COMMAND_QUEUE;
+   @autoreleasepool { finishQueue(q); }
+-  return CL_SUCCESS;
++  return q->context->lost;
+ }
+ 
+ static cl_int sync(cl_command_queue q, cl_command_type t, cl_uint n, const cl_event *list, cl_event *ev) {
+diff --git a/src/core/runtime/times.mm b/src/core/runtime/times.mm
+new file mode 100644
+index 0000000..074439f
+--- /dev/null
++++ b/src/core/runtime/times.mm
+@@ -0,0 +1,89 @@
++// METALCL_TIMES=1 logs where the GPU's time goes: once a program runs steadily, the time that each
++// kernel takes, measured for six seconds with every command in a batch of its own, and then once a
++// minute how fast commands go and how busy the GPU is.
++#include "objects.h"
++#include <algorithm>
++#include <cmath>
++#include <map>
++
++namespace mcl {
++
++std::atomic<bool> g_each{false}; // every command in a batch of its own, to time it
++
++namespace {
++
++constexpr uint64_t kSecond = 1000000000;
++struct Totals { uint64_t commands = 0, batches = 0, gpu = 0; };
++struct Time { uint64_t count = 0, ns = 0; };
++
++// All with g_lock held, but for `waits` and `waited`.
++Totals g_now;
++uint64_t g_at = 0, g_gpu_end = 0;
++std::atomic<uint64_t> g_waits{0}, g_waited{0};
++std::map<std::string, Time> g_kernels;
++enum class Do { Off, Look, Kernels, Run } g_doing = Do::Off;
++
++void start(uint64_t t) { g_now = {}, g_waits = 0, g_waited = 0, g_at = t; }
++
++void reportKernels() {
++  std::vector<std::pair<std::string, Time>> v(g_kernels.begin(), g_kernels.end());
++  std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second.ns > b.second.ns; });
++  uint64_t all = 0;
++  for (auto &k : v) all += k.second.ns;
++  for (auto &[name, k] : v)
++    logf("time of kernel %-40s %6llu times, %8.1f us each, %5.1f%%", name.c_str(), k.count, k.ns / 1e3 / k.count, k.ns * 100. / std::max<uint64_t>(all, 1));
++  g_kernels.clear();
++}
++
++void tick(uint64_t t) {
++  static int steady = 0;
++  static double last = 0;
++  if (!g_at) return start(t);
++  const uint64_t d = t - g_at;
++  if (g_doing == Do::Look) { // for three times five seconds with about as many commands
++    if (d < 5 * kSecond) return;
++    double r = g_now.commands * 1e9 / d;
++    steady = r > 300 && std::abs(r - last) < 0.2 * r ? steady + 1 : 0;
++    last = r;
++    if (steady == 3) g_doing = Do::Kernels, g_each = true;
++    start(t);
++  } else if (g_doing == Do::Kernels) {
++    if (d < 6 * kSecond) return;
++    g_each = false, g_doing = Do::Run;
++    reportKernels();
++    start(t);
++  } else if (d >= 60 * kSecond) {
++    logf("time: %.0f commands/s, %.1f waits/s, %.0f batches/s, GPU busy %.0f%%, waiting %.0f%%",
++         g_now.commands * 1e9 / d, g_waits * 1e9 / d, g_now.batches * 1e9 / d, g_now.gpu * 100. / d, g_waited * 100. / d);
++    start(t);
++  }
++}
++
++} // namespace
++
++// For each command, on the thread that sends it.
++void timeCommand(uint64_t t) {
++  static const bool on = [] {
++    const char *e = getenv("METALCL_TIMES");
++    if (e && atoi(e)) g_doing = Do::Look;
++    return g_doing != Do::Off;
++  }();
++  if (on) g_now.commands++, tick(t);
++}
++
++// When the GPU has done a batch, from `start` to `end`.
++void timeBatch(const std::vector<Event> &commands, uint64_t start, uint64_t end) {
++  g_now.batches++;
++  if (end <= start) return;
++  uint64_t from = std::max(start, g_gpu_end);
++  if (end > from) g_now.gpu += end - from, g_gpu_end = end;
++  if (!g_each || commands.size() != 1) return;
++  auto &e = *commands[0].get();
++  Time &k = g_kernels[e.name ? e.name : e.type == CL_COMMAND_READ_BUFFER ? "(read)" : e.type == CL_COMMAND_WRITE_BUFFER ? "(write)" : "(other)"];
++  k.count++, k.ns += end - start;
++}
++
++// Before and after sleeping until a batch has completed.
++void timeWait(uint64_t from, uint64_t to) { g_waits++, g_waited += to - from; }
++
++} // namespace mcl
+diff --git a/vendor/README.md b/vendor/README.md
+index 7750df2..b64d72c 100644
+--- a/vendor/README.md
++++ b/vendor/README.md
+@@ -10,6 +10,7 @@
+ ## Fixes to libclc
+ 
+ - `clc_vstore.cl`: `vstore_half_rtp` and `_rtn` returned zero for values, `float` or `double`, smaller than the smallest half denormal.
++- `clc_convert_float.inc`: `convert_float_rtz`, `_rtp` and `_rtn` of doubles were wrong where the result is subnormal, on devices that flush these.
+ - `clc_sign.inc`: `sign(NaN)` returned a zero with the sign of the NaN.
+ - `clc_exp.inc`, `clc_exp2.inc`: `exp` and `exp2` returned zero where the result is subnormal.
+ - `clc_ldexp.cl`: overflowed for large exponents and rounded twice. The compiler now expands `ldexp`.
+diff --git a/vendor/libclc/clc/lib/generic/conversion/clc_convert_float.inc b/vendor/libclc/clc/lib/generic/conversion/clc_convert_float.inc
+index 2e2d60d..b2d02c4 100644
+--- a/vendor/libclc/clc/lib/generic/conversion/clc_convert_float.inc
++++ b/vendor/libclc/clc/lib/generic/conversion/clc_convert_float.inc
+@@ -71,6 +71,14 @@ _CLC_OVERLOAD _CLC_DEF __CLC_GENTYPE __CLC_FUNCTION(__CLC_GENTYPE_SRC x) {
+ 
+ // Rounding mode conversion
+ 
++#ifndef __CLC_I2F
++// MetalCL: the floating-point number whose bits, as an integer, are d from those of r. nextafter, nextup and nextdown
++// take a subnormal r for zero on devices without subnormals, and what they returned was not next to r.
++#define __CLC_STEP(r, d)                                                       \
++  __CLC_AS_GENTYPE(                                                            \
++      (__CLC_S_GENTYPE)(__CLC_AS_S_GENTYPE(r) + (__CLC_S_GENTYPE)(d)))
++#endif
++
+ _CLC_OVERLOAD _CLC_DEF __CLC_GENTYPE __CLC_XCONCAT(__CLC_FUNCTION,
+                                                    _rte)(__CLC_GENTYPE_SRC x) {
+   return __CLC_FUNCTION(x);
+@@ -93,7 +101,11 @@ _CLC_OVERLOAD _CLC_DEF __CLC_GENTYPE __CLC_XCONCAT(__CLC_FUNCTION,
+ #if defined(__CLC_I2F) && (__CLC_GENSIZE_SRC >= __CLC_FPSIZE)
+   c = c || __CLC_CONVERT_S_GENTYPE((__CLC_GENTYPE_SRC)__CLC_SRC_MAX == x);
+ #endif
++#ifdef __CLC_I2F
+   __CLC_GENTYPE sel = __clc_select(r, __clc_nextafter(r, __CLC_FP_LIT(0.0)), c);
++#else
++  __CLC_GENTYPE sel = __clc_select(r, __CLC_STEP(r, -1), c);
++#endif
+ #if defined(__CLC_I2F) && (__CLC_FPSIZE == 16) && (__CLC_GENSIZE_SRC >= 16)
+ #if defined(__CLC_GEN_S) && (__CLC_GENSIZE_SRC == 16)
+   // short is 16 bits signed, so the maximum value rounded to zero is
+@@ -118,8 +130,15 @@ _CLC_OVERLOAD _CLC_DEF __CLC_GENTYPE __CLC_XCONCAT(__CLC_FUNCTION,
+ #else
+   __CLC_GENTYPE_SRC y = __CLC_XCONCAT(__clc_convert_, __CLC_GENTYPE_SRC)(r);
+ #endif
++#ifdef __CLC_I2F
+   __CLC_GENTYPE sel =
+       __clc_select(r, __clc_nextup(r), __CLC_CONVERT_S_GENTYPE(y < x));
++#else
++  __CLC_GENTYPE up = __clc_select(__CLC_STEP(r, -1), __CLC_STEP(r, 1),
++                                  __CLC_CONVERT_S_GENTYPE(
++                                      __CLC_AS_S_GENTYPE(r) >= (__CLC_S_GENTYPE)0));
++  __CLC_GENTYPE sel = __clc_select(r, up, __CLC_CONVERT_S_GENTYPE(y < x));
++#endif
+ 
+ #ifndef __CLC_I2F
+   if (__CLC_GENTYPE_DENORMS_ARE_ZERO)
+@@ -146,7 +165,14 @@ _CLC_OVERLOAD _CLC_DEF __CLC_GENTYPE __CLC_XCONCAT(__CLC_FUNCTION,
+ #if defined(__CLC_I2F) && (__CLC_GENSIZE_SRC >= __CLC_FPSIZE)
+   c = c || __CLC_CONVERT_S_GENTYPE((__CLC_GENTYPE_SRC)__CLC_SRC_MAX == x);
+ #endif
++#ifdef __CLC_I2F
+   __CLC_GENTYPE sel = __clc_select(r, __clc_nextdown(r), c);
++#else
++  __CLC_GENTYPE down = __clc_select(__CLC_STEP(r, 1), __CLC_STEP(r, -1),
++                                    __CLC_CONVERT_S_GENTYPE(
++                                        __CLC_AS_S_GENTYPE(r) >= (__CLC_S_GENTYPE)0));
++  __CLC_GENTYPE sel = __clc_select(r, down, c);
++#endif
+ 
+ #ifndef __CLC_I2F
+   if (__CLC_GENTYPE_DENORMS_ARE_ZERO)
+@@ -168,3 +194,4 @@ _CLC_OVERLOAD _CLC_DEF __CLC_GENTYPE __CLC_XCONCAT(__CLC_FUNCTION,
+ }
+ 
+ #undef __CLC_SRC_MAX
++#undef __CLC_STEP

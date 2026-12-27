@@ -1,0 +1,90 @@
+diff --git a/build/ntdll-unix/env_ios.c b/build/ntdll-unix/env_ios.c
+index c2f88ad..8dcf4db 100644
+--- a/build/ntdll-unix/env_ios.c
++++ b/build/ntdll-unix/env_ios.c
+@@ -1445,13 +1445,14 @@ static void add_registry_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
+  *
+  * Return the initial console handles.
+  */
++extern int fw_output( int fd );  /* the app's: 1 and 2 may be another program's */
+ static void get_initial_console( RTL_USER_PROCESS_PARAMETERS *params )
+ {
+     int output_fd = -1;
+ 
+     wine_server_fd_to_handle( 0, GENERIC_READ|SYNCHRONIZE,  OBJ_INHERIT, &params->hStdInput );
+-    wine_server_fd_to_handle( 1, GENERIC_WRITE|SYNCHRONIZE, OBJ_INHERIT, &params->hStdOutput );
+-    wine_server_fd_to_handle( 2, GENERIC_WRITE|SYNCHRONIZE, OBJ_INHERIT, &params->hStdError );
++    wine_server_fd_to_handle( fw_output( 1 ), GENERIC_WRITE|SYNCHRONIZE, OBJ_INHERIT, &params->hStdOutput );
++    wine_server_fd_to_handle( fw_output( 2 ), GENERIC_WRITE|SYNCHRONIZE, OBJ_INHERIT, &params->hStdError );
+ 
+     if (main_image_info.SubSystemType != IMAGE_SUBSYSTEM_WINDOWS_CUI)
+         return;
+diff --git a/build/ntdll-unix/server_ios.c b/build/ntdll-unix/server_ios.c
+index dd92c34..7163620 100644
+--- a/build/ntdll-unix/server_ios.c
++++ b/build/ntdll-unix/server_ios.c
+@@ -2685,7 +2685,7 @@ unsigned long long ios_fps_cap_dxmt_pace( void )
+  * (47 user-interactive, 37 user-initiated, 31 default, 20 utility, 4 background,
+  * 97 real-time). All calls are made on the xprobe thread; nothing is resolved
+  * while the switch is off. */
+-static int ios_power_probe_on;   /* read where the samplers are armed */
++enum { ios_power_probe_on = 0 };   /* left out: it needs undocumented functions */
+ 
+ struct ios_pp_thr { uint64_t tid; uint32_t wtid; char role[6]; int pri; double p_mj, e_mj; };
+ static struct ios_pp_thr ios_pp_thr[256];
+@@ -5464,7 +5464,8 @@ static int server_connect(void)
+ #ifdef WINE_IOS
+         wine_log_write("[Wine connect] attempting connect...");
+ #endif
+-        if (connect( s, (struct sockaddr *)&addr, slen ) != -1)
++        extern int fw_connect( int, const struct sockaddr *, socklen_t );  /* the app's: from the thread's folder */
++        if (fw_connect( s, (struct sockaddr *)&addr, slen ) != -1)
+         {
+ #ifdef WINE_IOS
+             wine_log_write("[Wine connect] CONNECTED to wineserver!");
+@@ -6898,7 +6899,7 @@ void server_init_process_done(void)
+             /* 1: a [power] line every 5 s (coalition GPU energy, IOReport, battery) and [power-t] (energy per thread) */
+             const char *probe_env = getenv("MADEIRA_POWER_PROBE");
+             ios_lean_diag = lean_env && *lean_env && strcmp(lean_env, "0") != 0;
+-            ios_power_probe_on = probe_env && *probe_env && strcmp(probe_env, "0") != 0;
++            (void)probe_env;
+             if (probes < 2)
+                 wine_log_write("[probes] MADEIRA_PROBES=%s: thread sampler, guest RIP profile and W-thread profiler off%s",
+                                probes_env, probes ? "; [xp] counters stay" : "; [xp] counters off too");
+diff --git a/build/ntdll-unix/virtual_ios.c b/build/ntdll-unix/virtual_ios.c
+index 5719b45..bab63da 100644
+--- a/build/ntdll-unix/virtual_ios.c
++++ b/build/ntdll-unix/virtual_ios.c
+@@ -12564,6 +12564,7 @@ static void ios_init_stub_tables(void)
+  * libdxmt_combined.a (originally __wine_unix_call_funcs, renamed in
+  * winemetal_unix.c to avoid collision with our own ntdll table). */
+ extern const void *dxmt_winemetal_unix_call_funcs[];
++extern const void *metalcl_unix_call_funcs[];
+ 
+ /* DXMT's winemetal_unix.c, linked into the same image, reports per-frame
+  * statistics into the "[frame]" instrument (ios_frame_stats_on and the
+@@ -12965,6 +12966,10 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
+             libname = "dnsapi (libresolv)";
+             funcs64 = (const void *)dnsapi_unix_call_funcs;
+             funcs_wow64 = (const void *)dnsapi_unix_call_wow64_funcs;
++        } else if (!wow && match && strstr(match, "metalcl")) {
++            /* MetalCL's Wine module: OpenCL on the GPU, for the GPU cores. */
++            libname = "metalcl";
++            funcs64 = (const void *)metalcl_unix_call_funcs;
+         } else if (match && strstr(match, "win32u")) {
+             /* Register win32u's NtUser / NtGdi syscall table in slot 1.
+              * Activating this causes user32 process_attach to crash until
+diff --git a/build/wineserver/request_ios.c b/build/wineserver/request_ios.c
+index 1ba6249..3c976f6 100644
+--- a/build/wineserver/request_ios.c
++++ b/build/wineserver/request_ios.c
+@@ -1316,7 +1316,8 @@ static void acquire_lock(void)
+ #ifdef HAVE_STRUCT_SOCKADDR_UN_SUN_LEN
+     addr.sun_len = slen;
+ #endif
+-    if (bind( fd, (struct sockaddr *)&addr, slen ) == -1)
++    extern int fw_bind( int, const struct sockaddr *, socklen_t );  /* the app's: from the thread's folder */
++    if (fw_bind( fd, (struct sockaddr *)&addr, slen ) == -1)
+     {
+         if ((errno == EEXIST) || (errno == EADDRINUSE))
+         {
