@@ -26,11 +26,35 @@ they add in another order, and in molecular dynamics each difference grows until
 has to agree is
 
 - **exactly:** the number of steps, frames and records, their times, and the atoms;
-- **nearly:** everything that both calculate from the same state. For CPU units these are the energies of the first step. For
-  GPU units they are the forces and the energy of the last state, compared with a calculation in double precision, and the
+- **nearly:** everything that both calculate from the same state. For CPU units these are the energies of the first step
+  ([details](#the-first-step-of-a-cpu-unit)). For GPU units they are the forces and the energy of the last state, compared with a calculation in double precision, and the
   lengths of the bonds that are held fixed;
 - **on average:** energies, temperature, pressure or volume, and the structure of the water, over the whole run. The allowed
   difference comes from how much these values vary by chance.
+
+### The first step of a CPU unit
+
+GROMACS adds up the energies in single precision. The large ones are sums of millions of numbers, and their rounding depends
+on how many numbers the processor adds at a time and on how many threads share the work. For the first step of the tested Work unit, the short-range Coulomb energy was -441,749 kJ/mol in double precision. The same core for Windows gives
+
+| Threads | 4 numbers at a time (SSE4.1) | 8 numbers at a time (AVX2) |
+| --- | --- | --- |
+| 1 | -442,924 | -442,346 |
+| 4 | -441,875 | -441,807 |
+| 6 | -441,811 | -441,750 |
+
+and an iPhone with 6 threads, which adds 4 numbers at a time, -441,808. The forces, and with them the motion of the atoms,
+don't depend on these sums. So `verify.py` calculates the first step with Folding@home's core for older processors, and with
+as many threads as the device has used. That leaves differences of about 0.001%, and 0.005% are allowed. The averages may
+differ by as much as this rounding does between the two calculations.
+
+### Duplicate frames
+
+If a CPU core is cut off, for example because iOS ends the app, it resumes from its last checkpoint. What it has written
+since then stays in its files, and it writes that again. This is so on every system: GROMACS doesn't shorten its files when
+it is built for Folding@home (`prepareForAppending` in `handlerestart.cpp`), and the core for Windows does the same. Our
+check only counts the frames written last. The app leaves the files as they are, because the core keeps
+checksums of them.
 
 ## What it can't check
 

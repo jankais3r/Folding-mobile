@@ -12,8 +12,8 @@ makes any difference grow until the atoms are elsewhere. What has to agree are t
 state, and over the whole run the averages, within the statistical error. So this checks:
 
 - The result files: as many steps, frames and records, up to the same time.
-- CPU cores (GROMACS): every energy term of the first step, which both calculate from the same coordinates, and the
-  averages and fluctuations of every term, the temperature and the pressure over all steps.
+- CPU cores (GROMACS): every energy term of the first step, which both calculate from the same coordinates and add up in
+  the same way, and the averages and fluctuations of every term, the temperature and the pressure over all steps.
 - GPU cores (OpenMM): the last state's constraints, temperatures, energy and forces, the latter against double precision,
   and the volume and the energies of the solute's bonds, angles and torsions over the whole run."""
 import argparse, ctypes, glob, hashlib, io, json, math, os, re, shutil, struct, subprocess, sys, tarfile, time
@@ -22,6 +22,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WINE = [] if os.name == "nt" else ["wine"]   # to test this script elsewhere
 K = 0.00831446261815324          # kJ/mol/K
 SIGMAS = 5                       # a check fails beyond this many standard errors, and what the text next to it says
+
+# The cores for processors that calculate with 4 numbers at a time, as the iPhone and the iPad do; AVX2 has 8. By core and
+# version, with the SHA-256 of the package.
+NARROW = {"a8": "sse2", "a9": "sse4_1"}
+NARROW_SHA256 = {"a8 0.0.12": "45e2e1e50c3c51259e30673fce3fb6de5a4774692d65ae187bb60af844491218",
+                 "a9 0.0.12": "ebfd291f76be1419f1c114a288230485b06953ec8314975cc135950cb0a4965e"}
 
 report = []
 failed = []
@@ -71,15 +77,15 @@ def sha256(path):
     return h.hexdigest()
 
 
-def get_core(core):
+def get_core(core, kind=""):
     """The core for Windows, from Folding@home's servers. Without its libraries for CUDA and HIP it uses OpenCL, as on the
     iPhone and the iPad."""
-    folder = os.path.join(HERE, f"core-{core['name']}-{core['version']}")
+    folder = os.path.join(HERE, f"core-{core['name']}-{core['version']}{kind and '-' + kind}")
     exe = os.path.join(folder, f"FahCore_{core['name']}.exe")
     if os.path.isfile(exe):
         return exe
     package = os.path.join(HERE, core["url"].rsplit("/", 1)[1])
-    print(f"Getting core {core['name']} {core['version']} from Folding@home...")
+    print(f"Getting core {core['name']} {core['version']}{kind and ' (' + kind + ')'} from Folding@home...")
     # Folding@home has the same files on both servers.
     for url in (core["url"], re.sub(r"//cores2?\.", lambda m: "//cores." if "2" in m[0] else "//cores2.", core["url"])):
         if subprocess.run(["curl", "--fail", "--location", "--progress-bar", "--retry", "3", "--output", package, url]).returncode == 0:
@@ -148,6 +154,42 @@ def watch(core, log):
     return last[0] if last else 0
 
 
+def command(exe, options):
+    line = WINE + [exe, "-dir", "unit", "-suffix", "01", "-version", "8.5.6"] + options
+    return line if WINE else line + ["-lifeline", str(os.getpid())]   # it stops if this script is gone
+
+
+def first_step(exe, threads):
+    """The energies of the unit's first step, calculated by this core with this many threads"""
+    folder = os.path.join(HERE, "pc", "first")
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(os.path.join(folder, "unit"))
+    shutil.copyfile(os.path.join(HERE, "unit", "wudata_01.dat"), os.path.join(folder, "unit", "wudata_01.dat"))
+    print(f"  Calculating the first step with {threads} threads...", end="\r", flush=True)
+    core = subprocess.Popen(command(exe, ["-np", str(threads)]), cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        before = None
+        for _ in range(600):
+            time.sleep(1)
+            try:
+                with open(os.path.join(folder, "unit", "01", "md.log"), "rb") as f:
+                    found = {n: x[0] for n, x in energies(f.read())[2].items()}
+            except (OSError, ValueError, TypeError):   # the core hasn't got there yet
+                found = None
+            if found and found == before:   # complete
+                return found
+            before = found
+            if core.poll() is not None:
+                break
+        stop("The core for the first step failed on this PC, so there is nothing to compare. This says nothing about the results.")
+    finally:
+        core.kill()
+        core.wait()
+        time.sleep(1)   # until Windows lets go of its files
+        shutil.rmtree(folder, ignore_errors=True)
+        print(" " * 78, end="\r")
+
+
 def calculate(exe, options):
     """Runs the core until the unit is complete. Returns the folder with its results."""
     work = os.path.join(HERE, "pc", "unit")
@@ -160,9 +202,6 @@ def calculate(exe, options):
         shutil.copyfile(os.path.join(HERE, "unit", "wudata_01.dat"), os.path.join(work, "wudata_01.dat"))
     log = os.path.join(work, "logfile_01.txt")
     print("\nCalculating the whole unit. This takes hours. To stop, press Ctrl+C; to go on later, start verify.bat again.")
-    command = WINE + [exe, "-dir", "unit", "-suffix", "01", "-version", "8.5.6"] + options
-    if not WINE:
-        command += ["-lifeline", str(os.getpid())]   # it stops if this script is gone
     tries, furthest = 0, 0
     while True:
         for name in ("wudata_01.lock", "wuresults_01.dat"):   # left if the last run was cut off
@@ -171,7 +210,7 @@ def calculate(exe, options):
         if os.path.exists(log):
             os.replace(log, log[:-4] + time.strftime("-%Y%m%d-%H%M%S.txt"))
         with open(os.path.join(HERE, "pc", "core.log"), "ab") as out:
-            core = subprocess.Popen(command, cwd=os.path.join(HERE, "pc"), stdout=out, stderr=out,
+            core = subprocess.Popen(command(exe, options), cwd=os.path.join(HERE, "pc"), stdout=out, stderr=out,
                                     creationflags=0x4000 if os.name == "nt" else 0)   # below normal priority
             try:
                 step = watch(core, log)
@@ -263,13 +302,13 @@ def steady(x):
     return len(x) / spread(x)[1] >= 25 and max(parts) <= 2 * min(parts)
 
 
-def compare(name, unit, phone, here, slack=0.0, always=False):
-    """Are the means of two series the same but for chance, and for this share of them?"""
+def compare(name, unit, phone, here, slack=0.0, always=False, more=0.0):
+    """Are the means of two series the same but for chance, for this share of them, and for this much more?"""
     a, b = np.asarray(phone, float), np.asarray(here, float)
     if not always and a.std() * b.std() and not (steady(a) and steady(b)):
         return say(f"  -      {name}: {DEVICE} {a.mean():.6g}, PC {b.mean():.6g}{unit and " " + unit}; changes too slowly in this unit to be compared")
     d, e = a.mean() - b.mean(), math.hypot(spread(a)[0], spread(b)[0])
-    limit = SIGMAS * e + slack * abs(b.mean())
+    limit = SIGMAS * e + slack * abs(b.mean()) + more
     check(abs(d) <= limit, name, f"{DEVICE} {a.mean():.6g}, PC {b.mean():.6g}{unit and " " + unit}; {abs(d):.2g} apart, up to {limit:.2g} can be chance")
 
 
@@ -282,6 +321,16 @@ def belongs(name, unit, value, here):
 
 # ---- Result files
 
+def once(steps):
+    """Which of the frames or records with these steps to keep, and what to say about the others. If a core is cut off, all
+    that it wrote after its last checkpoint stays in its files, and it writes that again when it goes on. That is so on every
+    system: GROMACS doesn't shorten its files when it is built for Folding@home."""
+    steps = np.asarray(steps)
+    keep = np.append(steps[:-1] < np.minimum.accumulate(steps[::-1])[::-1][1:], True) if len(steps) else np.zeros(0, bool)
+    more = len(steps) - keep.sum()
+    return keep, f"; {more} more {'is' if more == 1 else 'are'} from before the core was cut off and calculated {'it' if more == 1 else 'them'} again" if more else ""
+
+
 def check_files(phone, here):
     say("Result files")
     missing = sorted(set(here) - set(phone))
@@ -289,10 +338,16 @@ def check_files(phone, here):
     for name in sorted(set(phone) & set(here)):
         if name.endswith(".xtc"):
             a, b = xtc_frames(phone[name]), xtc_frames(here[name])
-            check([f[:3] for f in a] == [f[:3] for f in b], name, f"{len(a)} frames of {a[0][0] if a else 0} atoms, this PC has {len(b)}; the same steps and times")
+            (keep, more), (mine, _) = (once([f[1] for f in x]) for x in (a, b))
+            a, b = ([f[:3] for f, k in zip(x, y) if k] for x, y in ((a, keep), (b, mine)))
+            same = a == b
+            check(same, name, f"{len(a)} frames of {a[0][0] if a else 0} atoms, this PC has {len(b)}; {'the same' if same else 'other'} steps and times{more}")
         elif name.endswith(".xvg"):
             a, b = table(phone[name]), table(here[name])
-            check(a.shape == b.shape and np.isfinite(a).all() and (a[:, 0] == b[:, 0]).all(), name, f"{len(a)} records of {a.shape[1]} numbers, this PC has {len(b)}; the same times")
+            (keep, more), (mine, _) = once(a[:, 0]), once(b[:, 0])
+            a, b = a[keep], b[mine]
+            same = a.shape == b.shape and (a[:, 0] == b[:, 0]).all()
+            check(same and np.isfinite(a).all(), name, f"{len(a)} records of {a.shape[1]} numbers, this PC has {len(b)}; {'the same' if same else 'other'} times{more}")
         elif name.endswith(".gro"):
             a, b = (d.decode().split("\n") for d in (phone[name], here[name]))
             check(len(a) == len(b) and [l[:20] for l in a[1:-2]] == [l[:20] for l in b[1:-2]], name, f"{int(a[1])} atoms, this PC has {int(b[1])}; the same names")
@@ -332,7 +387,7 @@ def energies(log):
     return np.array(steps), series.pop("Time"), series
 
 
-def check_cpu(phone, here):
+def check_cpu(phone, here, core):
     if not all("md.log" in f for f in (phone, here)):
         stop("These results have no md.log to compare. Please check another unit of this core.")
     (steps, time_, a), (steps_here, _, b) = energies(phone["md.log"]), energies(here["md.log"])
@@ -344,19 +399,31 @@ def check_cpu(phone, here):
     if len(names) < len(b) - 6 or len(steps) < 20:
         stop("These results have too few energies to compare. Please check another unit of this core.")
 
-    say("\nThe first step, which both calculate from the same coordinates (kJ/mol)")
+    # GROMACS adds up the energies in single precision. For large ones the rounding then depends on how many numbers the
+    # processor adds at a time, and on how many threads share the work: the Coulomb energy of one and the same state can
+    # differ by more than 0.1%. The forces, and so the atoms' motion, don't depend on these sums. So for the first step this PC adds
+    # up as the iPhone has done, which leaves differences of 0.001%.
+    threads = [int(n) for n in re.findall(rb"Using (\d+) OpenMP thread", phone["md.log"])]   # each time that the core started
+    narrow = dict(core, url=core["url"].replace("avx2_256", NARROW[core["name"]]), sha256=NARROW_SHA256.get(f"{core['name']} {core['version']}"))
+    exe = get_core(narrow, NARROW[core["name"]])
+    first = {n: first_step(exe, n) for n in dict.fromkeys(threads)}
+
+    say(f"\nThe first step, which both calculate from the same coordinates and with {threads[0]} threads (kJ/mol)")
     for n in names:
         if n in ("Constr. rmsd", "Pressure (bar)"):   # only rounding, and the small difference of large numbers
             continue
-        x, y = a[n][0], b[n][0]
-        check(abs(x - y) <= 1e-4 * abs(y) + 0.01, n, f"{DEVICE} {x:.6g}, PC {y:.6g}")
+        x, y = a[n][0], first[threads[0]][n]
+        check(abs(x - y) <= 5e-5 * abs(y) + 0.01, n, f"{DEVICE} {x:.6g}, PC {y:.6g}")
+    def rounding(n):
+        """How far the sums of the two whole calculations can be apart for that reason alone"""
+        return max(abs(f[n] - b[n][0]) for f in first.values())
 
     say("\nThe averages over all steps (kJ/mol, K, bar)")
     for n in names:
         if n == "Constr. rmsd":
             check(a[n].mean() <= 2 * b[n].mean() + 1e-7, n, f"{DEVICE} {a[n].mean():.1e}, PC {b[n].mean():.1e}")
         elif n in WHOLE:
-            compare(n, "", a[n], b[n], 1e-4)
+            compare(n, "", a[n], b[n], 1e-4, more=0 if n == "Pressure (bar)" else rounding(n))
         elif not n.startswith("Conserved") and not expanded:
             compare(n, "", a[n], b[n], 0.03)
     atoms = re.search(rb"There are: (\d+) Atoms", phone["md.log"])
@@ -690,7 +757,7 @@ def main():
         if gpu:
             check_gpu(phone, here, computer, folder)
         else:
-            check_cpu(phone, here)
+            check_cpu(phone, here, core)
     except Exception as e:   # a file is damaged
         check(False, "the results", f"can't be read ({type(e).__name__}: {e})")
 
